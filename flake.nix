@@ -71,7 +71,7 @@
         DOTNET_CLI_TELEMETRY_OPTOUT = "1";
         packages = [
           pkgs.alejandra
-          pkgs.nodePackages.markdown-link-check
+          pkgs.markdown-link-check
           pkgs.shellcheck
           pkgs.xmlstarlet
           pkgs.claude-code
