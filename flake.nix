@@ -17,8 +17,8 @@
         config.allowUnfree = true;
       };
       pname = "WoofWare.WeakHashTable";
-      dotnet-sdk = pkgs.dotnetCorePackages.sdk_9_0;
-      dotnet-runtime = pkgs.dotnetCorePackages.runtime_9_0;
+      dotnet-sdk = pkgs.dotnetCorePackages.sdk_11_0;
+      dotnet-runtime = pkgs.dotnetCorePackages.runtime_11_0;
       version = "0.1";
       dotnetTool = dllOverride: toolName: toolVersion: hash:
         pkgs.stdenvNoCC.mkDerivation rec {
@@ -68,7 +68,7 @@
         DOTNET_CLI_TELEMETRY_OPTOUT = "1";
         packages = [
           pkgs.alejandra
-          pkgs.nodePackages.markdown-link-check
+          pkgs.lychee
           pkgs.shellcheck
           pkgs.xmlstarlet
           pkgs.claude-code
