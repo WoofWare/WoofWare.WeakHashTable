@@ -10,16 +10,46 @@
   <img alt="Project logo: minimalistic face of a cartoon Shiba Inu; its right-hand side is fading into dashed lines and vanishing in the breeze." src="logos/light.svg" width="300">
 </picture>
 
-This is the weak hash table from [janestreet/core_kernel](https://github.com/janestreet/core_kernel/tree/774a6821b14cbcdcde02cbbca1984ea32bf06184/weak_hashtbl).
+This F# port of [Jane Street’s weak hash table](https://github.com/janestreet/core_kernel/tree/774a6821b14cbcdcde02cbbca1984ea32bf06184/weak_hashtbl) holds keys strongly and values weakly.
+Use it to share objects while callers still need them and allow the garbage collector to free them afterwards.
 
-To quote the original documentation:
+## Using the table
 
-> A single-module library with a hashtable that keeps a weak pointer to each key's data and uses a finalizer to detect when the data is no longer referenced (by any non-weak pointers).
+```fsharp
+open System
+open WoofWare.WeakHashTable
 
-# Status
+let buffers = WeakHashTable.create<string, byte array> None
+let getBuffer name =
+    WeakHashTable.findOrAdd buffers name (fun () -> Array.zeroCreate<byte> 4096)
 
-I haven't thought very hard about this port; all the original tests have been ported and pass, but this library has seen no prod use, and for all I know is completely useless on .NET.
-Caveat emptor.
+let buffer = getBuffer "scratch"
+let sameBuffer = getBuffer "scratch"
+assert (Object.ReferenceEquals(buffer, sameBuffer))
+GC.KeepAlive buffer
+
+// Run periodically on the thread that owns the table.
+WeakHashTable.reclaimSpaceForKeysWithUnusedData buffers
+```
+
+Keep a strong reference to the whole value while you need it.
+Keeping only one field of a record alive can allow the record itself to disappear.
+After collection, `find` returns `None` and `mem` returns `false`.
+The key still occupies space until the finalizer has queued its cleanup and you reclaim it.
+An explicit null (including F# `None` as a stored option) stays live and `find` returns `Some null` for a stored null.
+
+Keys use the default .NET equality comparer. They must be non-null and keep stable equality and hash codes while stored.
+A key that references its own value will keep that value alive.
+If a `findOrAdd` factory installs a live binding for its key, that binding wins over the factory result.
+
+Serialize access to the table.
+The optional `setRunWhenUnusedData` callback runs on the finalizer thread, once per distinct collected value object, even if several keys shared it.
+It can run after `remove`, `replace` or `clear`. Keep the table alive to receive notifications.
+Use the callback to signal the owner and return promptly. Calling table operations from the callback can corrupt the table.
+
+## Status
+
+The original tests have been ported. This library has seen no production use. Caveat emptor.
 
 # Licence
 
