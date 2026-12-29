@@ -37,10 +37,10 @@ Keeping only one field of a record alive can allow the record itself to disappea
 After collection, `find` returns `None` and `mem` returns `false`.
 The key still occupies space until the finalizer has queued its cleanup and you reclaim it.
 An explicit null (including F# `None` as a stored option) stays live and `find` returns `Some null` for a stored null.
+`findOrAdd` calls the factory once on a miss. A stored null counts as a hit.
 
 Keys use the default .NET equality comparer. They must be non-null and keep stable equality and hash codes while stored.
 A key that references its own value will keep that value alive.
-If a `findOrAdd` factory installs a live binding for its key, that binding wins over the factory result.
 
 Serialize access to the table.
 The optional `setRunWhenUnusedData` callback runs on the finalizer thread, once per distinct collected value object, even if several keys shared it.
