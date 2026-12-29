@@ -128,15 +128,13 @@ module WeakHashTable =
             CleanupTable = ConditionalWeakTable ()
         }
 
-    /// Sets the callback to run when unused data is detected.
-    /// The callback fires when a value object is garbage collected (i.e., becomes unreachable).
-    /// This is tied to the value's lifetime, not the table entry's: the callback may fire even
-    /// after the key has been removed or the table cleared, as long as the value was previously
-    /// stored in the table and has now become unreachable. Keep the table alive to receive notifications.
+    /// Registers a callback for collection of each distinct non-null value object.
+    /// Sharing one object across keys produces one notification. A notification can
+    /// arrive after removal, replacement or clear. Keep the table alive to receive it.
     ///
-    /// WARNING: The callback runs on the finalizer thread. Do not call reclaimSpaceForKeysWithUnusedData
-    /// (or any other WeakHashTable operation) from within this callback, as doing so is not thread-safe
-    /// and may corrupt the table if concurrent access occurs from other threads.
+    /// The callback runs on the finalizer thread. Signal the owning thread and return
+    /// promptly. Do not access the table here, even to reclaim space. Exceptions from
+    /// the callback are ignored to protect the finalizer thread.
     let setRunWhenUnusedData<'Key, 'Value when 'Key : equality and 'Value : not struct>
         (t : WeakHashTable<'Key, 'Value>)
         (threadSafeF : unit -> unit)
