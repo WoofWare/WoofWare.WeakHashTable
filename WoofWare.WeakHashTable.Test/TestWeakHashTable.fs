@@ -615,14 +615,20 @@ module TestWeakHashTable =
         WeakHashTable.remove t key
         WeakReference key
 
+    // The tracker holds its registration list weakly. A second binding keeps that
+    // list reachable through the table after the helper removes the key under test.
+    let private tableSharingValue (value : obj) =
+        let table = WeakHashTable.create<obj, obj> None
+        WeakHashTable.addThrowing table (obj ()) value
+        table
+
     [<Test>]
     let ``remove releases reference-type key from tracker (memory test)`` () =
         // This test verifies that remove actually detaches the key from the tracker.
         // Without pruning, the tracker would hold a strong reference to the key,
         // preventing it from being GC'd even after removal from the table.
-        let t = WeakHashTable.create<obj, obj> None
         let value = obj ()
-
+        let t = tableSharingValue value
         let keyWeak = addKeyThenRemove t value
 
         // Force GC - if pruning worked, the key should be collected
@@ -663,8 +669,8 @@ module TestWeakHashTable =
         // 4. Keep oldValue alive, let newValue be collected
         // 5. GC - if replace properly detached from oldValue's tracker, key should be collected
         //         if replace is buggy, key would still be held by oldValue's tracker
-        let t = WeakHashTable.create<obj, obj> None
         let oldValue = obj ()
+        let t = tableSharingValue oldValue
 
         let keyWeak =
             let newValue = obj ()
@@ -699,9 +705,8 @@ module TestWeakHashTable =
         // the key should still be collectable after removal (not held multiple times).
         // Note: We can't directly observe the internal queue, but we verify the key isn't
         // retained multiple times by checking it can be collected after a single remove.
-        let t = WeakHashTable.create<obj, obj> None
         let value = obj ()
-
+        let t = tableSharingValue value
         let keyWeak = addKeyReplaceMultipleTimesThenRemove t value 5
 
         // Force GC - if deduplication worked, key should be collected (removed from tracker once)
