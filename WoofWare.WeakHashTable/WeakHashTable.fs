@@ -84,6 +84,7 @@ type WeakHashTable<'Key, 'Value when 'Key : equality and 'Value : not struct> =
     private
         {
             EntryByKey : Dictionary<'Key, Entry<'Key, 'Value>>
+            mutable Reclaiming : bool
             Notifications : Notifications<'Key>
             WeakNotifications : WeakReference<Notifications<'Key>>
             CleanupTable : ConditionalWeakTable<'Value, CleanupTracker<'Key>>
@@ -123,6 +124,7 @@ module WeakHashTable =
 
         {
             EntryByKey = Dictionary (defaultArg initialCapacity 0)
+            Reclaiming = false
             Notifications = notifications
             WeakNotifications = WeakReference<_> notifications
             CleanupTable = ConditionalWeakTable ()
@@ -147,12 +149,20 @@ module WeakHashTable =
         | ExplicitNull -> ()
         | Weak (_, node, _) -> node.List.Remove node
 
+    // Dictionary.Remove can call user code while the first queued node is still linked.
+    // A nested write could unlink that node or replace the entry being removed.
+    let private checkNotReclaiming (t : WeakHashTable<'Key, 'Value>) =
+        if t.Reclaiming then
+            invalidOp "A key's hash or equality method cannot modify this table during reclamation."
+
     /// Removes the binding and cancels any queued cleanup for this key.
     let remove<'Key, 'Value when 'Key : equality and 'Value : not struct>
         (t : WeakHashTable<'Key, 'Value>)
         (key : 'Key)
         : unit
         =
+        checkNotReclaiming t
+
         match t.EntryByKey.TryGetValue key with
         | false, _ -> ()
         | true, entry ->
@@ -162,6 +172,8 @@ module WeakHashTable =
 
     /// Clears all bindings, including registrations awaiting reclamation.
     let clear<'Key, 'Value when 'Key : equality and 'Value : not struct> (t : WeakHashTable<'Key, 'Value>) : unit =
+        checkNotReclaiming t
+
         for entry in t.EntryByKey.Values do
             detach entry.Binding
 
@@ -170,13 +182,16 @@ module WeakHashTable =
         while t.Notifications.Pending.TryDequeue () |> fst do
             ()
 
-    /// Reclaims slots whose values have been collected. If a key throws during removal,
-    /// the unfinished group remains queued for the next call. Run this on the owning
-    /// thread, never from the callback registered by setRunWhenUnusedData.
+    /// Reclaims slots whose values have been collected. Run this on the owning thread,
+    /// never from the callback registered by setRunWhenUnusedData.
+    /// If a key's hash or equality method tries to change bindings or reclaim this table
+    /// recursively, the nested operation raises InvalidOperationException. If removal
+    /// throws, the unfinished group remains queued for the next call.
     let reclaimSpaceForKeysWithUnusedData<'Key, 'Value when 'Key : equality and 'Value : not struct>
         (t : WeakHashTable<'Key, 'Value>)
         : unit
         =
+        checkNotReclaiming t
         let pending = t.Notifications.Pending
 
         let rec drain () =
@@ -194,7 +209,12 @@ module WeakHashTable =
                 pending.TryDequeue () |> ignore
                 drain ()
 
-        drain ()
+        t.Reclaiming <- true
+
+        try
+            drain ()
+        finally
+            t.Reclaiming <- false
 
     // Passing the out parameters explicitly avoids tuple allocations in Debug.
     let private readBinding (binding : Binding<'Key, 'Value>) =
@@ -250,6 +270,7 @@ module WeakHashTable =
         (data : 'Value)
         : unit
         =
+        checkNotReclaiming t
         // The dictionary is the only place user-defined hashing and equality run.
         // Finish that work before registering any callback or unlinking the old node.
         let mutable entry = Unchecked.defaultof<_>
@@ -294,6 +315,8 @@ module WeakHashTable =
         (data : 'Value)
         : unit
         =
+        checkNotReclaiming t
+
         if mem t key then
             raise (KeyAlreadyInUseException key)
 
@@ -310,6 +333,7 @@ module WeakHashTable =
         match lookup t key with
         | ValueSome value -> value
         | ValueNone ->
+            checkNotReclaiming t
             let candidate = defaultF ()
             // The factory can remove, reclaim or populate this key.
             match lookup t key with

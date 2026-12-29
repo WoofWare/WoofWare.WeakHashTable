@@ -317,6 +317,75 @@ module TestRegressions =
         Table.reclaimSpaceForKeysWithUnusedData table
         Table.keyIsUsingSpace table key |> shouldEqual false
 
+    type private ReentrantKey (onEquality : bool) =
+        let mutable action : unit -> unit = ignore
+
+        let runOnce () =
+            let f = action
+            action <- ignore
+            f ()
+
+        member _.Arm f = action <- f
+
+        override this.Equals other =
+            if onEquality then
+                runOnce ()
+
+            obj.ReferenceEquals (this, other)
+
+        override _.GetHashCode () =
+            if not onEquality then
+                runOnce ()
+
+            1
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private seedShared table first second =
+        let value = obj ()
+        Table.addThrowing table first value
+        Table.addThrowing table second value
+        GC.KeepAlive value
+
+    [<TestCase(false) ; TestCase(true)>]
+    let ``reclamation rejects reentrant writes and preserves both registrations for retry`` (onEquality : bool) =
+        let replacement = obj ()
+        let first = ReentrantKey onEquality
+        let second = ReentrantKey onEquality
+
+        let writes =
+            [
+                (fun table -> Table.replace table first replacement)
+                (fun table -> Table.addThrowing table first replacement)
+                (fun table ->
+                    Table.findOrAdd table first (fun () -> failwith "Unexpected factory call")
+                    |> ignore
+                )
+                (fun table -> Table.remove table first)
+                Table.clear
+                Table.reclaimSpaceForKeysWithUnusedData
+            ]
+
+        for write in writes do
+            let table = Table.create<ReentrantKey, obj> None
+            seedShared table first second
+            collect ()
+            first.Arm (fun () -> write table)
+
+            Assert.Throws<InvalidOperationException> (fun () -> Table.reclaimSpaceForKeysWithUnusedData table)
+            |> ignore
+
+            Table.mem table first |> shouldEqual false
+            Table.keyIsUsingSpace table first |> shouldEqual true
+            Table.keyIsUsingSpace table second |> shouldEqual true
+
+            // A replacement outside the key callback cancels only its own pending removal.
+            Table.replace table first replacement
+            Table.reclaimSpaceForKeysWithUnusedData table
+            Table.find table first |> shouldEqual (Some replacement)
+            Table.keyIsUsingSpace table second |> shouldEqual false
+
+        GC.KeepAlive replacement
+
     [<TestCase(true) ; TestCase(false)>]
     let ``queued cleanup never hashes a retired key`` (clear : bool) =
         let table = Table.create<FaultingKey, obj> None
