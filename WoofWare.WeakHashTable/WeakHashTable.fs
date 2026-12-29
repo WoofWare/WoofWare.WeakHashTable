@@ -12,46 +12,19 @@ open System.Runtime.CompilerServices
 exception KeyAlreadyInUseException of obj
 
 /// <summary>
-/// A hashtable that keeps a weak pointer to each key's data and uses a finalizer to
-/// detect when the data is no longer referenced (by any non-weak pointers).
+/// A dictionary with strong keys and weak values. Serialize access to the table.
 /// </summary>
 /// <remarks>
-///    Once a key's data is finalized, the table will effectively behave as if the key is not
-///    in the table, e.g., [find] will return [None]. However, one must call
-///    [reclaim_space_for_keys_with_unused_data] to actually reclaim the space used by the
-///    table for such keys.
-///
-///    Unlike (OCaml's) [Weak.Make], which also describes itself as a "weak hashtable,"
-///    [Weak_hashtbl] gives a dictionary-style structure. In fact, OCaml's [Weak.Make] may
-///    better be described as a weak set.
-/// </remarks>
-/// <remarks>
-///    There's a tricky type of bug one can write with this module, e.g.:
-///
-///    {[
-///      type t =
-///        { foo : string
-///        ; bar : float Incr.t
-///        }
-///
-///      let tbl = Weak_hashtbl.create ()
-///      let x1 =
-///        let t = Weak_hashtbl.find_or_add tbl key ~default:(fun () ->
-///          (... some function that computes a t...))
-///        in
-///        t.bar
-///    ]}
-///
-///    At this point, the data associated with [key] is unreachable (since all we did with it
-///    was project out field [bar]), so it may disappear from the table at any time. *)
-/// </remarks>
-/// <remarks>
-///    <b>Callback lifetime:</b> The [ThreadSafeRunWhenUnusedData] callback is tied to the
-///    <i>value's</i> lifetime, not the table entry's lifetime. If you [remove] a key or [clear]
-///    the table, the callback may still fire later when the value object is garbage collected
-///    (assuming no other strong references keep it alive). This is by design: the callback
-///    signals "this value is no longer referenced anywhere," which remains meaningful even
-///    after the entry is removed from the table.
+/// Keys must be non-null and have stable hash codes and equality under the default .NET
+/// comparer. A key that references its own value keeps that value alive.
+/// Keep a strong reference to the whole value for as long as you need it. Holding
+/// just one of its fields may allow the value to be collected.
+/// <para>
+/// After collection, <c>find</c> returns <c>None</c>. Call
+/// <c>WeakHashTable.reclaimSpaceForKeysWithUnusedData table</c> periodically to
+/// remove the keys whose cleanup notifications have arrived. An explicitly stored
+/// null is a live binding and stays present until removed, replaced or cleared.
+/// </para>
 /// </remarks>
 type WeakHashTable<'Key, 'Value when 'Key : equality and 'Value : not struct> =
     private
