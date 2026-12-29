@@ -241,6 +241,8 @@ module TestRegressions =
         let table = Table.create<obj, obj> None
         let value = obj ()
         let keys = Array.init 1000 (fun _ -> insertAndClear table value)
+        // Reuse the value so an undetached registration list would stay reachable.
+        Table.addThrowing table (obj ()) value
         collect ()
         keys |> Array.exists (fun key -> key.IsAlive) |> shouldEqual false
         GC.KeepAlive value
