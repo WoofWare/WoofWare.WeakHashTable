@@ -342,7 +342,11 @@ module WeakHashTable =
                 ValueNone
 
     /// Returns the current value, including Some null for an explicit null.
-    let find (t : WeakHashTable<'Key, 'Value>) (key : 'Key) : 'Value option =
+    let find<'Key, 'Value when 'Key : equality and 'Value : not struct>
+        (t : WeakHashTable<'Key, 'Value>)
+        (key : 'Key)
+        : 'Value option
+        =
         match lookup t key with
         | ValueNone -> None
         | ValueSome value -> Some value
