@@ -303,11 +303,10 @@ module TestWeakHashTable =
             Baz : string
         }
 
-    [<Test>]
-    let ``mega test`` () =
-        let t = WeakHashTable.create<int, Struct ref> None
-
-        let createData foo =
+    // Return from the frame that holds the value before testing whether it was collected.
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private withBlock (foo : int) (action : Struct ref -> unit) : unit =
+        let block =
             {
                 Foo = foo
                 Bar = 0
@@ -315,31 +314,23 @@ module TestWeakHashTable =
             }
             |> ref
 
+        action block
+        GC.KeepAlive block
+
+    [<Test>]
+    let ``mega test`` () =
+        let t = WeakHashTable.create<int, Struct ref> None
+
         let stabilize () =
             forceGc ()
             WeakHashTable.reclaimSpaceForKeysWithUnusedData t
 
-        // Use mutable cells to control lifetime
-        let b1 = ref (createData 1)
-        let b2 = ref (createData 2)
-        let b3 = ref (createData 3)
-        let b4 = ref (createData 4)
-
-        let blackhole (r : Struct ref ref) : unit = r := createData 0
-
         let k1, k2, k3 = 1, 2, 3
 
-        // Add using findOrAdd
-        let add (k : int) (bref : Struct ref ref) =
-            WeakHashTable.findOrAdd t k (fun () -> bref.Value) |> ignore<Struct ref>
+        let add k block =
+            WeakHashTable.findOrAdd t k (fun () -> block) |> ignore<Struct ref>
 
-        add k1 b1
-        add k2 b2
-        add k3 b3
-
-        // Checking [is_absent k] is stronger than checking that [is_none (find tbl k)].  We
-        // want to make sure that a key has been removed from the table, and in particular rule
-        // out the case where the key is in the table but the corresponding weak is none.
+        // A dead weak reference must also release the key's slot.
         let isAbsent k = not (WeakHashTable.keyIsUsingSpace t k)
 
         let isBlock k (b : Struct ref) =
@@ -347,38 +338,46 @@ module TestWeakHashTable =
             | None -> false
             | Some found -> Object.ReferenceEquals (found, b)
 
-        // All should be present
-        isBlock k1 !b1 |> shouldEqual true
-        isBlock k2 !b2 |> shouldEqual true
-        isBlock k3 !b3 |> shouldEqual true
+        withBlock
+            4
+            (fun b4 ->
+                withBlock
+                    3
+                    (fun b3 ->
+                        withBlock
+                            2
+                            (fun b2 ->
+                                withBlock
+                                    1
+                                    (fun b1 ->
+                                        add k1 b1
+                                        add k2 b2
+                                        add k3 b3
 
-        // Clear b1 and stabilize
-        blackhole b1
+                                        isBlock k1 b1 |> shouldEqual true
+                                        isBlock k2 b2 |> shouldEqual true
+                                        isBlock k3 b3 |> shouldEqual true
+                                    )
+
+                                stabilize ()
+                                isAbsent k1 |> shouldEqual true
+                                isBlock k2 b2 |> shouldEqual true
+                                isBlock k3 b3 |> shouldEqual true
+                            )
+
+                        stabilize ()
+                        isAbsent k1 |> shouldEqual true
+                        isAbsent k2 |> shouldEqual true
+                        isBlock k3 b3 |> shouldEqual true
+
+                        WeakHashTable.replace t k3 b4
+                    )
+
+                stabilize ()
+                isBlock k3 b4 |> shouldEqual true
+            )
+
         stabilize ()
-
-        isAbsent k1 |> shouldEqual true
-        isBlock k2 !b2 |> shouldEqual true
-        isBlock k3 !b3 |> shouldEqual true
-
-        // Clear b2 and stabilize
-        blackhole b2
-        stabilize ()
-
-        isAbsent k1 |> shouldEqual true
-        isAbsent k2 |> shouldEqual true
-        isBlock k3 !b3 |> shouldEqual true
-
-        // Replace k3 with b4
-        WeakHashTable.replace t k3 b4.Value
-        blackhole b3
-        stabilize ()
-
-        isBlock k3 !b4 |> shouldEqual true
-
-        // Clear b4 and stabilize
-        blackhole b4
-        stabilize ()
-
         isAbsent k3 |> shouldEqual true
 
     [<Test>]
