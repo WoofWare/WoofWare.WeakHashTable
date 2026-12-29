@@ -37,7 +37,12 @@ Keeping only one field of a record alive can allow the record itself to disappea
 After collection, `find` returns `None` and `mem` returns `false`.
 The key still occupies space until the finalizer has queued its cleanup and you reclaim it.
 An explicit null (including F# `None` as a stored option) stays live and `find` returns `Some null` for a stored null.
+
 `findOrAdd` calls the factory once on a miss. A stored null counts as a hit.
+When the factory returns, `findOrAdd` checks the key again.
+If the factory left a live value under that key (including null), `findOrAdd` returns that value.
+Otherwise it stores and returns the factory result.
+If the factory throws, the exception propagates and any changes the factory made to the table remain in effect.
 
 Keys use the default .NET equality comparer. They must be non-null and keep stable equality and hash codes while stored.
 A key that references its own value will keep that value alive.
