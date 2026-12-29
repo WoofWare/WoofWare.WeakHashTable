@@ -9,6 +9,7 @@
     <ItemGroup>
         <Compile Include="TestWeakHashTable.fs" />
         <Compile Include="TestSurface.fs" />
+        <Compile Include="TestModel.fs" />
     </ItemGroup>
 
     <ItemGroup>
