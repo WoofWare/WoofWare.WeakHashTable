@@ -5,6 +5,7 @@ open System
 open System.Collections.Generic
 open System.Collections.Concurrent
 open System.Runtime.CompilerServices
+open System.Threading
 
 /// Indicates that you tried to add a value to a WeakHashTable under a key that already had a value.
 ///
@@ -95,7 +96,7 @@ type WeakHashTable<'Key, 'Value when 'Key : equality and 'Value : not struct> =
     private
         {
             EntryByKey : Dictionary<'Key, Entry<'Key, 'Value>>
-            mutable AccessingEntries : bool
+            mutable ActiveKeyAccesses : int
             Notifications : Notifications<'Key>
             WeakNotifications : WeakReference<Notifications<'Key>>
             CleanupTable : ConditionalWeakTable<'Value, CleanupTracker<'Key, 'Value>>
@@ -137,7 +138,7 @@ module WeakHashTable =
 
         {
             EntryByKey = Dictionary (defaultArg initialCapacity 0)
-            AccessingEntries = false
+            ActiveKeyAccesses = 0
             Notifications = notifications
             WeakNotifications = WeakReference<_> notifications
             CleanupTable = ConditionalWeakTable ()
@@ -166,18 +167,19 @@ module WeakHashTable =
     // Even a read can invoke a key's GetHashCode or Equals. Allow nested reads,
     // but keep writes out until the dictionary and registration agree again.
     let private checkCanWrite (t : WeakHashTable<'Key, 'Value>) =
-        if t.AccessingEntries then
+        if Volatile.Read &t.ActiveKeyAccesses <> 0 then
             invalidOp "A key's hash or equality method cannot modify this table."
 
     // Pass the key explicitly so no closure captures it, including in Debug.
     let inline private withKey (t : WeakHashTable<'Key, 'Value>) (key : 'Key) action =
-        let previous = t.AccessingEntries
-        t.AccessingEntries <- true
+        // Concurrent readers can finish in either order. This guards callbacks only,
+        // so callers must still serialize writes against all other operations.
+        Interlocked.Increment &t.ActiveKeyAccesses |> ignore
 
         try
             action t.EntryByKey key
         finally
-            t.AccessingEntries <- previous
+            Interlocked.Decrement &t.ActiveKeyAccesses |> ignore
 
     /// Removes the binding and cancels any queued cleanup for this key.
     let remove<'Key, 'Value when 'Key : equality and 'Value : not struct>

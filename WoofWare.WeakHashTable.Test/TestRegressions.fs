@@ -2,6 +2,8 @@ namespace WoofWare.WeakHashTable.Test
 
 open System
 open System.Runtime.CompilerServices
+open System.Threading
+open System.Threading.Tasks
 open NUnit.Framework
 open FsUnitTyped
 open WoofWare.WeakHashTable
@@ -400,6 +402,37 @@ module TestRegressions =
         Table.remove table key
         Table.keyIsUsingSpace table key |> shouldEqual false
         GC.KeepAlive other
+
+    [<Test>]
+    let ``overlapping reads allow a subsequent write when the first reader leaves first`` () =
+        let table = Table.create<ReentrantKey, obj> (Some 2)
+        let first = ReentrantKey false
+        let second = ReentrantKey false
+        use started = new ManualResetEventSlim ()
+        use finish = new ManualResetEventSlim ()
+
+        first.Arm (fun () ->
+            started.Set ()
+            finish.Wait (TimeSpan.FromSeconds 10.0) |> shouldEqual true
+        )
+
+        let reader = Task.Run (fun () -> Table.mem table first)
+
+        try
+            started.Wait (TimeSpan.FromSeconds 10.0) |> shouldEqual true
+
+            second.Arm (fun () ->
+                finish.Set ()
+                reader.GetAwaiter().GetResult () |> shouldEqual false
+            )
+
+            Table.keyIsUsingSpace table second |> shouldEqual false
+        finally
+            finish.Set ()
+            reader.GetAwaiter().GetResult () |> ignore
+
+        Table.addThrowing table first null
+        Table.mem table first |> shouldEqual true
 
     [<TestCase(false) ; TestCase(true)>]
     let ``key callbacks cannot clear a table during a lookup or write`` (onEquality : bool) =
