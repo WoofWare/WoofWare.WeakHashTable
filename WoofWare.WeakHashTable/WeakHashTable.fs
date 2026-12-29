@@ -84,7 +84,7 @@ type WeakHashTable<'Key, 'Value when 'Key : equality and 'Value : not struct> =
     private
         {
             EntryByKey : Dictionary<'Key, Entry<'Key, 'Value>>
-            mutable Reclaiming : bool
+            mutable AccessingEntries : bool
             Notifications : Notifications<'Key>
             WeakNotifications : WeakReference<Notifications<'Key>>
             CleanupTable : ConditionalWeakTable<'Value, CleanupTracker<'Key>>
@@ -111,7 +111,9 @@ module WeakHashTableCrate =
 
 [<RequireQualifiedAccess>]
 module WeakHashTable =
-    /// Creates a new weak hash table
+    /// Creates a new weak hash table. A key's hash and equality methods may read
+    /// other bindings, but attempting to change bindings or reclaim space in the
+    /// same table from those methods raises InvalidOperationException.
     let create<'Key, 'Value when 'Key : equality and 'Value : not struct>
         (initialCapacity : int option)
         : WeakHashTable<'Key, 'Value>
@@ -124,7 +126,7 @@ module WeakHashTable =
 
         {
             EntryByKey = Dictionary (defaultArg initialCapacity 0)
-            Reclaiming = false
+            AccessingEntries = false
             Notifications = notifications
             WeakNotifications = WeakReference<_> notifications
             CleanupTable = ConditionalWeakTable ()
@@ -149,11 +151,21 @@ module WeakHashTable =
         | ExplicitNull -> ()
         | Weak (_, node, _) -> node.List.Remove node
 
-    // Dictionary.Remove can call user code while the first queued node is still linked.
-    // A nested write could unlink that node or replace the entry being removed.
-    let private checkNotReclaiming (t : WeakHashTable<'Key, 'Value>) =
-        if t.Reclaiming then
-            invalidOp "A key's hash or equality method cannot modify this table during reclamation."
+    // Even a read can invoke a key's GetHashCode or Equals. Allow nested reads,
+    // but keep writes out until the dictionary and registration agree again.
+    let private checkCanWrite (t : WeakHashTable<'Key, 'Value>) =
+        if t.AccessingEntries then
+            invalidOp "A key's hash or equality method cannot modify this table."
+
+    // Pass the key explicitly so no closure captures it, including in Debug.
+    let inline private withKey (t : WeakHashTable<'Key, 'Value>) (key : 'Key) action =
+        let previous = t.AccessingEntries
+        t.AccessingEntries <- true
+
+        try
+            action t.EntryByKey key
+        finally
+            t.AccessingEntries <- previous
 
     /// Removes the binding and cancels any queued cleanup for this key.
     let remove<'Key, 'Value when 'Key : equality and 'Value : not struct>
@@ -161,18 +173,23 @@ module WeakHashTable =
         (key : 'Key)
         : unit
         =
-        checkNotReclaiming t
+        checkCanWrite t
 
-        match t.EntryByKey.TryGetValue key with
-        | false, _ -> ()
-        | true, entry ->
-            // Complete all user-defined hashing and equality before touching the registration.
-            if t.EntryByKey.Remove key then
-                detach entry.Binding
+        withKey
+            t
+            key
+            (fun entries key ->
+                match entries.TryGetValue key with
+                | false, _ -> ()
+                | true, entry ->
+                    // Complete all user-defined hashing and equality before touching the registration.
+                    if entries.Remove key then
+                        detach entry.Binding
+            )
 
     /// Clears all bindings, including registrations awaiting reclamation.
     let clear<'Key, 'Value when 'Key : equality and 'Value : not struct> (t : WeakHashTable<'Key, 'Value>) : unit =
-        checkNotReclaiming t
+        checkCanWrite t
 
         for entry in t.EntryByKey.Values do
             detach entry.Binding
@@ -191,7 +208,7 @@ module WeakHashTable =
         (t : WeakHashTable<'Key, 'Value>)
         : unit
         =
-        checkNotReclaiming t
+        checkCanWrite t
         let pending = t.Notifications.Pending
 
         let rec drain () =
@@ -201,7 +218,9 @@ module WeakHashTable =
                 // Replacement and removal unlink the exact node, including after enqueue.
                 // Only current bindings for this collected value can remain in the list.
                 while group.Count > 0 do
-                    if not (t.EntryByKey.Remove group.First.Value) then
+                    let removed = withKey t group.First.Value (fun entries key -> entries.Remove key)
+
+                    if not removed then
                         invalidOp "A registered key could not be removed. Did its hash code change?"
 
                     group.RemoveFirst ()
@@ -209,12 +228,7 @@ module WeakHashTable =
                 pending.TryDequeue () |> ignore
                 drain ()
 
-        t.Reclaiming <- true
-
-        try
-            drain ()
-        finally
-            t.Reclaiming <- false
+        drain ()
 
     // Passing the out parameters explicitly avoids tuple allocations in Debug.
     let private readBinding (binding : Binding<'Key, 'Value>) =
@@ -229,12 +243,17 @@ module WeakHashTable =
                 ValueNone
 
     let private lookup (t : WeakHashTable<'Key, 'Value>) key =
-        let mutable entry = Unchecked.defaultof<_>
+        withKey
+            t
+            key
+            (fun entries key ->
+                let mutable entry = Unchecked.defaultof<_>
 
-        if t.EntryByKey.TryGetValue (key, &entry) then
-            readBinding entry.Binding
-        else
-            ValueNone
+                if entries.TryGetValue (key, &entry) then
+                    readBinding entry.Binding
+                else
+                    ValueNone
+            )
 
     /// Checks whether a live binding exists, including an explicitly stored null.
     let mem<'Key, 'Value when 'Key : equality and 'Value : not struct>
@@ -250,7 +269,7 @@ module WeakHashTable =
         (key : 'Key)
         : bool
         =
-        t.EntryByKey.ContainsKey key
+        withKey t key (fun entries key -> entries.ContainsKey key)
 
     /// Returns the current value, including Some null for an explicit null.
     let find<'Key, 'Value when 'Key : equality and 'Value : not struct>
@@ -270,19 +289,26 @@ module WeakHashTable =
         (data : 'Value)
         : unit
         =
-        checkNotReclaiming t
-        // The dictionary is the only place user-defined hashing and equality run.
-        // Finish that work before registering any callback or unlinking the old node.
-        let mutable entry = Unchecked.defaultof<_>
+        checkCanWrite t
 
-        if not (t.EntryByKey.TryGetValue (key, &entry)) then
-            entry <-
-                {
-                    Key = key
-                    Binding = ExplicitNull
-                }
+        let entry =
+            withKey
+                t
+                key
+                (fun entries key ->
+                    let mutable entry = Unchecked.defaultof<_>
 
-            t.EntryByKey.Add (key, entry)
+                    if not (entries.TryGetValue (key, &entry)) then
+                        entry <-
+                            {
+                                Key = key
+                                Binding = ExplicitNull
+                            }
+
+                        entries.Add (key, entry)
+
+                    entry
+                )
 
         match readBinding entry.Binding with
         | ValueSome current when Object.referenceEquals current data -> ()
@@ -315,7 +341,7 @@ module WeakHashTable =
         (data : 'Value)
         : unit
         =
-        checkNotReclaiming t
+        checkCanWrite t
 
         if mem t key then
             raise (KeyAlreadyInUseException key)
@@ -333,7 +359,7 @@ module WeakHashTable =
         match lookup t key with
         | ValueSome value -> value
         | ValueNone ->
-            checkNotReclaiming t
+            checkCanWrite t
             let candidate = defaultF ()
             // The factory can remove, reclaim or populate this key.
             match lookup t key with

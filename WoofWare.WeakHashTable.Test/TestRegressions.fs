@@ -339,6 +339,80 @@ module TestRegressions =
 
             1
 
+    [<TestCase(false) ; TestCase(true)>]
+    let ``key callbacks cannot replace a binding during removal`` (onEquality : bool) =
+        let table = Table.create<ReentrantKey, obj> None
+        let key = ReentrantKey onEquality
+        let value = obj ()
+        let other = obj ()
+        Table.addThrowing table key value
+
+        // The first lookup finds the entry. The second callback runs inside Dictionary.Remove.
+        key.Arm (fun () ->
+            key.Arm (fun () ->
+                Table.remove table key
+                Table.replace table key other
+            )
+        )
+
+        Assert.Throws<InvalidOperationException> (fun () -> Table.remove table key)
+        |> ignore
+
+        Table.find table key |> shouldEqual (Some value)
+        Table.remove table key
+        Table.keyIsUsingSpace table key |> shouldEqual false
+        GC.KeepAlive other
+
+    [<TestCase(false) ; TestCase(true)>]
+    let ``key callbacks cannot clear a table during a lookup or write`` (onEquality : bool) =
+        let table = Table.create<ReentrantKey, obj> None
+        let key = ReentrantKey onEquality
+        let value = obj ()
+        Table.addThrowing table key value
+
+        for operation in
+            [
+                (fun () -> Table.find table key |> ignore)
+                (fun () -> Table.keyIsUsingSpace table key |> ignore)
+                (fun () -> Table.replace table key null)
+                (fun () -> Table.addThrowing table key null)
+                (fun () -> Table.remove table key)
+            ] do
+            key.Arm (fun () -> Table.clear table)
+            Assert.Throws<InvalidOperationException> (fun () -> operation ()) |> ignore
+            Table.find table key |> shouldEqual (Some value)
+
+        GC.KeepAlive value
+
+    [<Test>]
+    let ``a nested read cannot enable a second add from the key's hash`` () =
+        let table = Table.create<ReentrantKey, obj> (Some 2)
+        let key = ReentrantKey false
+        let other = ReentrantKey false
+        let value = obj ()
+        Table.addThrowing table other value
+        seedDead table key
+        collect ()
+        Table.mem table key |> shouldEqual false
+        Table.keyIsUsingSpace table key |> shouldEqual true
+
+        // Attempt a competing insertion after the duplicate check.
+        key.Arm (fun () ->
+            key.Arm (fun () ->
+                Table.find table other |> shouldEqual (Some value)
+                Table.addThrowing table key value
+            )
+        )
+
+        Assert.Throws<InvalidOperationException> (fun () -> Table.addThrowing table key null)
+        |> ignore
+
+        Table.mem table key |> shouldEqual false
+        Table.reclaimSpaceForKeysWithUnusedData table
+        Table.keyIsUsingSpace table key |> shouldEqual false
+        Table.find table other |> shouldEqual (Some value)
+        GC.KeepAlive value
+
     [<MethodImpl(MethodImplOptions.NoInlining)>]
     let private seedShared table first second =
         let value = obj ()
