@@ -327,21 +327,25 @@ module WeakHashTable =
 
                 reraise ()
 
-    /// Finds the value associated with a key
-    let find<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        : 'Value option
-        =
+    let private lookup (t : WeakHashTable<'Key, 'Value>) key =
         if t.NullValueKeys.Contains key then
-            Some Unchecked.defaultof<'Value>
+            ValueSome Unchecked.defaultof<'Value>
         else
-            match t.EntryByKey.TryGetValue key with
-            | true, entry ->
+            // Passing the out parameter explicitly avoids a tuple allocation in Debug.
+            let mutable entry = Unchecked.defaultof<_>
+
+            if t.EntryByKey.TryGetValue (key, &entry) then
                 match entry.Target with
-                | :? 'Value as value -> Some value
-                | _ -> None
-            | false, _ -> None
+                | :? 'Value as value -> ValueSome value
+                | _ -> ValueNone
+            else
+                ValueNone
+
+    /// Returns the current value, including Some null for an explicit null.
+    let find (t : WeakHashTable<'Key, 'Value>) (key : 'Key) : 'Value option =
+        match lookup t key with
+        | ValueNone -> None
+        | ValueSome value -> Some value
 
     /// Returns the live value or calls defaultF once on a miss. If defaultF installs a live
     /// value for this key (including null), that value wins. Otherwise stores and returns its result.
@@ -351,13 +355,13 @@ module WeakHashTable =
         (defaultF : unit -> 'Value)
         : 'Value
         =
-        match find t key with
-        | Some value -> value
-        | None ->
+        match lookup t key with
+        | ValueSome value -> value
+        | ValueNone ->
             let candidate = defaultF ()
             // The factory can remove, reclaim or populate this key.
-            match find t key with
-            | Some value -> value
-            | None ->
+            match lookup t key with
+            | ValueSome value -> value
+            | ValueNone ->
                 replace t key candidate
                 candidate
