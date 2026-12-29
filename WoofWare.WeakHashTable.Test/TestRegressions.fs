@@ -420,6 +420,24 @@ module TestRegressions =
         Table.addThrowing table second value
         GC.KeepAlive value
 
+    [<Test>]
+    let ``a retry finishes a partially reclaimed group without revisiting removed keys`` () =
+        let table = Table.create<FaultingKey, obj> None
+        let first = FaultingKey ()
+        let second = FaultingKey ()
+        seedShared table first second
+        collect ()
+        second.FailOnCall 1
+
+        Assert.Throws<HashFailure> (fun () -> Table.reclaimSpaceForKeysWithUnusedData table)
+        |> ignore
+
+        Table.keyIsUsingSpace table first |> shouldEqual false
+        Table.keyIsUsingSpace table second |> shouldEqual true
+        first.FailOnCall 1
+        Table.reclaimSpaceForKeysWithUnusedData table
+        Table.keyIsUsingSpace table second |> shouldEqual false
+
     [<TestCase(false) ; TestCase(true)>]
     let ``reclamation rejects reentrant writes and preserves both registrations for retry`` (onEquality : bool) =
         let replacement = obj ()

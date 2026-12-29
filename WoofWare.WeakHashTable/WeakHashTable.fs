@@ -210,13 +210,12 @@ module WeakHashTable =
         =
         checkCanWrite t
         let pending = t.Notifications.Pending
+        let mutable group = Unchecked.defaultof<_>
 
-        let rec drain () =
-            match pending.TryPeek () with
-            | false, _ -> ()
-            | true, group ->
-                // Replacement and removal unlink the exact node, including after enqueue.
-                // Only current bindings for this collected value can remain in the list.
+        // TryPeek can keep dequeued groups reachable through a preserved queue segment.
+        // Take ownership of each group and put it back only if there is unfinished work.
+        while pending.TryDequeue &group do
+            try
                 while group.Count > 0 do
                     let removed = withKey t group.First.Value (fun entries key -> entries.Remove key)
 
@@ -224,11 +223,9 @@ module WeakHashTable =
                         invalidOp "A registered key could not be removed. Did its hash code change?"
 
                     group.RemoveFirst ()
-
-                pending.TryDequeue () |> ignore
-                drain ()
-
-        drain ()
+            with _ ->
+                pending.Enqueue group
+                reraise ()
 
     // Passing the out parameters explicitly avoids tuple allocations in Debug.
     let private readBinding (binding : Binding<'Key, 'Value>) =
