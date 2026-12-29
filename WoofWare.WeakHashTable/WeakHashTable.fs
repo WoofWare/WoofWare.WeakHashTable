@@ -343,49 +343,21 @@ module WeakHashTable =
                 | _ -> None
             | false, _ -> None
 
-    /// Finds the value for a key or adds a new one using the default function
+    /// Returns the live value or calls defaultF once on a miss. If defaultF installs a live
+    /// value for this key (including null), that value wins. Otherwise stores and returns its result.
     let findOrAdd<'Key, 'Value when 'Key : equality and 'Value : not struct>
         (t : WeakHashTable<'Key, 'Value>)
         (key : 'Key)
         (defaultF : unit -> 'Value)
         : 'Value
         =
-        // First check if key has a null value
-        if t.NullValueKeys.Contains key then
-            Unchecked.defaultof<'Value>
-        else
-            match t.EntryByKey.TryGetValue key with
-            | true, entry ->
-                match entry.Target with
-                | :? 'Value as value -> value
-                | _ ->
-                    // Entry exists but value is dead; get new value
-                    let data = defaultF ()
-
-                    if Object.isNull data then
-                        // Store null in NullValueKeys, remove dead entry from EntryByKey
-                        t.NullValueKeys.Add key |> ignore<bool>
-                        t.EntryByKey.Remove key |> ignore<bool>
-                    else
-                        setData t key entry data
-
-                    data
-            | false, _ ->
-                // No entry exists; get value first
-                let data = defaultF ()
-
-                if Object.isNull data then
-                    // Store null in NullValueKeys
-                    t.NullValueKeys.Add key |> ignore<bool>
-                else
-                    let entry = WeakReference (null : obj)
-                    t.EntryByKey.[key] <- entry
-
-                    try
-                        setData t key entry data
-                    with _ ->
-                        // If setData throws after we created a new entry, clean it up
-                        t.EntryByKey.Remove key |> ignore<bool>
-                        reraise ()
-
-                data
+        match find t key with
+        | Some value -> value
+        | None ->
+            let candidate = defaultF ()
+            // The factory can remove, reclaim or populate this key.
+            match find t key with
+            | Some value -> value
+            | None ->
+                replace t key candidate
+                candidate
