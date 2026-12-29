@@ -14,6 +14,13 @@ module TestRegressions =
     [<MethodImpl(MethodImplOptions.NoInlining)>]
     let private seedDead table key = Table.addThrowing table key (obj ())
 
+    let private assertNoAllocations (run : int -> unit) =
+        run 1_000
+        let before = GC.GetAllocatedBytesForCurrentThread ()
+        run 10_000
+        let allocated = GC.GetAllocatedBytesForCurrentThread () - before
+        allocated |> shouldEqual 0L
+
     [<TestCase(true) ; TestCase(false)>]
     let ``findOrAdd cache hits allocate nothing`` (storeNull : bool) =
         let table = Table.create<int, obj> None
@@ -26,13 +33,33 @@ module TestRegressions =
                 if not (obj.ReferenceEquals (value, Table.findOrAdd table 1 factory)) then
                     failwith "Wrong cached value"
 
-        // Warm up the lookup and reuse the same factory throughout the measurement.
-        readHits 1_000
-        let before = GC.GetAllocatedBytesForCurrentThread ()
-        readHits 10_000
-        let allocated = GC.GetAllocatedBytesForCurrentThread () - before
+        assertNoAllocations readHits
         GC.KeepAlive value
-        allocated |> shouldEqual 0L
+
+    [<TestCase(true) ; TestCase(false)>]
+    let ``replacing a value with itself allocates nothing`` (storeNull : bool) =
+        let table = Table.create<int, obj> None
+        let value = if storeNull then null else obj ()
+        Table.addThrowing table 1 value
+
+        assertNoAllocations (fun count ->
+            for _ = 1 to count do
+                Table.replace table 1 value
+        )
+
+        Table.find table 1 |> shouldEqual (Some value)
+        GC.KeepAlive value
+
+    [<Test>]
+    let ``replace installs an equal but distinct object`` () =
+        let table = Table.create<int, int ref> None
+        let first = ref 1
+        let second = ref 1
+        Table.addThrowing table 1 first
+        Table.replace table 1 second
+        let stored = Table.find table 1 |> Option.get
+        obj.ReferenceEquals (stored, second) |> shouldEqual true
+        GC.KeepAlive first
 
     [<TestCase(true) ; TestCase(false)>]
     let ``findOrAdd respects nested mutations and always returns the stored value`` (dead : bool) =

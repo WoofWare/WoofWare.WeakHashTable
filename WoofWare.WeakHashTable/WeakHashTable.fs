@@ -196,20 +196,23 @@ module WeakHashTable =
 
         drain ()
 
+    // Passing the out parameters explicitly avoids tuple allocations in Debug.
+    let private readBinding (binding : Binding<'Key, 'Value>) =
+        match binding with
+        | ExplicitNull -> ValueSome Unchecked.defaultof<'Value>
+        | Weak (target, _, _) ->
+            let mutable value = Unchecked.defaultof<'Value>
+
+            if target.TryGetTarget &value then
+                ValueSome value
+            else
+                ValueNone
+
     let private lookup (t : WeakHashTable<'Key, 'Value>) key =
-        // Passing the out parameters explicitly avoids tuple allocations in Debug.
         let mutable entry = Unchecked.defaultof<_>
 
         if t.EntryByKey.TryGetValue (key, &entry) then
-            match entry.Binding with
-            | ExplicitNull -> ValueSome Unchecked.defaultof<'Value>
-            | Weak (target, _, _) ->
-                let mutable value = Unchecked.defaultof<'Value>
-
-                if target.TryGetTarget &value then
-                    ValueSome value
-                else
-                    ValueNone
+            readBinding entry.Binding
         else
             ValueNone
 
@@ -249,36 +252,38 @@ module WeakHashTable =
         =
         // The dictionary is the only place user-defined hashing and equality run.
         // Finish that work before registering any callback or unlinking the old node.
-        let entry =
-            match t.EntryByKey.TryGetValue key with
-            | true, entry -> entry
-            | false, _ ->
-                let entry =
-                    {
-                        Key = key
-                        Binding = ExplicitNull
-                    }
+        let mutable entry = Unchecked.defaultof<_>
 
-                t.EntryByKey.Add (key, entry)
-                entry
+        if not (t.EntryByKey.TryGetValue (key, &entry)) then
+            entry <-
+                {
+                    Key = key
+                    Binding = ExplicitNull
+                }
 
-        let binding =
-            if Object.isNull data then
-                ExplicitNull
-            else
-                let tracker =
-                    match t.CleanupTable.TryGetValue data with
-                    | true, tracker -> tracker
-                    | false, _ ->
-                        let tracker = CleanupTracker t.WeakNotifications
-                        t.CleanupTable.Add (data, tracker)
-                        tracker
+            t.EntryByKey.Add (key, entry)
 
-                let struct (node, handle) = tracker.Register entry.Key
-                Weak (WeakReference<'Value> data, node, handle)
+        match readBinding entry.Binding with
+        | ValueSome current when Object.referenceEquals current data -> ()
+        | _ ->
+            let binding =
+                if Object.isNull data then
+                    ExplicitNull
+                else
+                    let tracker =
+                        match t.CleanupTable.TryGetValue data with
+                        | true, tracker -> tracker
+                        | false, _ ->
+                            let tracker = CleanupTracker t.WeakNotifications
+                            t.CleanupTable.Add (data, tracker)
+                            tracker
 
-        detach entry.Binding
-        entry.Binding <- binding
+                    let struct (node, handle) = tracker.Register entry.Key
+                    Weak (WeakReference<'Value> data, node, handle)
+
+            detach entry.Binding
+            entry.Binding <- binding
+
         // The tracker must not finalize until its registration is rooted by the table.
         GC.KeepAlive data
 
