@@ -168,10 +168,10 @@ module WeakHashTable =
         t.NullValueKeys.Remove key |> ignore<bool>
 
     /// Clears all entries from the table.
-    /// Note: Keys may be retained in their values' cleanup trackers until those values are GC'd.
-    /// This is by design to avoid O(n) iteration; the keys won't cause functional issues since
-    /// reclaimSpaceForKeysWithUnusedData will find no entries for them.
     let clear<'Key, 'Value when 'Key : equality and 'Value : not struct> (t : WeakHashTable<'Key, 'Value>) : unit =
+        for key in t.EntryByKey.Keys do
+            detachKeyFromOldValue t key ValueNone
+
         t.EntryByKey.Clear ()
         t.NullValueKeys.Clear ()
 

@@ -145,3 +145,40 @@ module TestRegressions =
             collect ()
             calls |> shouldEqual 1
             GC.KeepAlive table
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private clearAndReuse table currentKey =
+        let retiredKey = ref 1
+        let data = obj ()
+        Table.addThrowing table retiredKey data
+        Table.clear table
+        Table.addThrowing table currentKey data
+        // Only mutate the key which is no longer in the table.
+        retiredKey.Value <- 2
+        GC.KeepAlive data
+
+    [<Test>]
+    let ``a retired key cannot interfere with a new equal key`` () =
+        let table = Table.create<int ref, obj> None
+        let key = ref 1
+        clearAndReuse table key
+        collect ()
+        Table.reclaimSpaceForKeysWithUnusedData table
+        Table.keyIsUsingSpace table key |> shouldEqual false
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private insertAndClear table value =
+        let key = obj ()
+        Table.addThrowing table key value
+        Table.clear table
+        WeakReference key
+
+    [<Test>]
+    let ``clear releases keys while the shared value is live`` () =
+        let table = Table.create<obj, obj> None
+        let value = obj ()
+        let keys = Array.init 1000 (fun _ -> insertAndClear table value)
+        collect ()
+        keys |> Array.exists (fun key -> key.IsAlive) |> shouldEqual false
+        GC.KeepAlive value
+        GC.KeepAlive table
