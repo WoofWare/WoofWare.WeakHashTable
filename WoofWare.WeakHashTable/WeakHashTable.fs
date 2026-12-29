@@ -148,7 +148,11 @@ module WeakHashTable =
         | Weak (_, node, _) -> node.List.Remove node
 
     /// Removes the binding and cancels any queued cleanup for this key.
-    let remove (t : WeakHashTable<'Key, 'Value>) (key : 'Key) : unit =
+    let remove<'Key, 'Value when 'Key : equality and 'Value : not struct>
+        (t : WeakHashTable<'Key, 'Value>)
+        (key : 'Key)
+        : unit
+        =
         match t.EntryByKey.TryGetValue key with
         | false, _ -> ()
         | true, entry ->
@@ -157,7 +161,7 @@ module WeakHashTable =
                 detach entry.Binding
 
     /// Clears all bindings, including registrations awaiting reclamation.
-    let clear (t : WeakHashTable<'Key, 'Value>) : unit =
+    let clear<'Key, 'Value when 'Key : equality and 'Value : not struct> (t : WeakHashTable<'Key, 'Value>) : unit =
         for entry in t.EntryByKey.Values do
             detach entry.Binding
 
@@ -169,7 +173,10 @@ module WeakHashTable =
     /// Reclaims slots whose values have been collected. If a key throws during removal,
     /// the unfinished group remains queued for the next call. Run this on the owning
     /// thread, never from the callback registered by setRunWhenUnusedData.
-    let reclaimSpaceForKeysWithUnusedData (t : WeakHashTable<'Key, 'Value>) : unit =
+    let reclaimSpaceForKeysWithUnusedData<'Key, 'Value when 'Key : equality and 'Value : not struct>
+        (t : WeakHashTable<'Key, 'Value>)
+        : unit
+        =
         let pending = t.Notifications.Pending
 
         let rec drain () =
@@ -207,10 +214,20 @@ module WeakHashTable =
             ValueNone
 
     /// Checks whether a live binding exists, including an explicitly stored null.
-    let mem (t : WeakHashTable<'Key, 'Value>) (key : 'Key) : bool = ValueOption.isSome (lookup t key)
+    let mem<'Key, 'Value when 'Key : equality and 'Value : not struct>
+        (t : WeakHashTable<'Key, 'Value>)
+        (key : 'Key)
+        : bool
+        =
+        ValueOption.isSome (lookup t key)
 
     /// Checks whether the key still occupies a slot, including after collection.
-    let keyIsUsingSpace (t : WeakHashTable<'Key, 'Value>) (key : 'Key) : bool = t.EntryByKey.ContainsKey key
+    let keyIsUsingSpace<'Key, 'Value when 'Key : equality and 'Value : not struct>
+        (t : WeakHashTable<'Key, 'Value>)
+        (key : 'Key)
+        : bool
+        =
+        t.EntryByKey.ContainsKey key
 
     /// Returns the current value, including Some null for an explicit null.
     let find<'Key, 'Value when 'Key : equality and 'Value : not struct>
@@ -224,7 +241,12 @@ module WeakHashTable =
 
     /// Adds or replaces a binding. A failure hashing or comparing a key leaves the
     /// previous binding and its cleanup registration intact.
-    let replace (t : WeakHashTable<'Key, 'Value>) (key : 'Key) (data : 'Value) : unit =
+    let replace<'Key, 'Value when 'Key : equality and 'Value : not struct>
+        (t : WeakHashTable<'Key, 'Value>)
+        (key : 'Key)
+        (data : 'Value)
+        : unit
+        =
         // The dictionary is the only place user-defined hashing and equality run.
         // Finish that work before registering any callback or unlinking the old node.
         let entry =
@@ -261,7 +283,12 @@ module WeakHashTable =
         GC.KeepAlive data
 
     /// Adds a binding or raises KeyAlreadyInUseException if a live binding already exists.
-    let addThrowing (t : WeakHashTable<'Key, 'Value>) (key : 'Key) (data : 'Value) : unit =
+    let addThrowing<'Key, 'Value when 'Key : equality and 'Value : not struct>
+        (t : WeakHashTable<'Key, 'Value>)
+        (key : 'Key)
+        (data : 'Value)
+        : unit
+        =
         if mem t key then
             raise (KeyAlreadyInUseException key)
 
