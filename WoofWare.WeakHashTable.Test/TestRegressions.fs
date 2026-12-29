@@ -105,3 +105,43 @@ module TestRegressions =
         |> ignore
 
         Table.find table 1 |> shouldEqual (Some nested)
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private abandon value action =
+        let table = Table.create<int, obj> None
+        let captured = obj ()
+        Table.setRunWhenUnusedData table (fun () -> GC.KeepAlive captured)
+        Table.addThrowing table 0 value
+        action table
+        WeakReference table, WeakReference captured
+
+    [<Test>]
+    let ``rooting a value does not root the owner or its callback`` () =
+        let value = obj ()
+
+        for action in [ ignore ; (fun table -> Table.remove table 0) ; Table.clear ] do
+            let owner, captured = abandon value action
+            collect ()
+            collect ()
+            owner.IsAlive |> shouldEqual false
+            captured.IsAlive |> shouldEqual false
+
+        GC.KeepAlive value
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private storeAndDetach table action =
+        let value = obj ()
+        Table.addThrowing table 0 value
+        action table
+        GC.KeepAlive value
+
+    [<Test>]
+    let ``a live owner still gets one notification after removal or clear`` () =
+        for action in [ (fun table -> Table.remove table 0) ; Table.clear ] do
+            let table = Table.create<int, obj> None
+            let mutable calls = 0
+            Table.setRunWhenUnusedData table (fun () -> calls <- calls + 1)
+            storeAndDetach table action
+            collect ()
+            calls |> shouldEqual 1
+            GC.KeepAlive table

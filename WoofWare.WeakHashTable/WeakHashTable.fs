@@ -11,6 +11,12 @@ open System.Runtime.CompilerServices
 /// Contains the key that already had a value.
 exception KeyAlreadyInUseException of obj
 
+type private Notifications<'Key> =
+    {
+        Pending : ConcurrentQueue<'Key>
+        mutable Callback : unit -> unit
+    }
+
 /// <summary>
 /// A dictionary with strong keys and weak values. Serialize access to the table.
 /// </summary>
@@ -33,8 +39,10 @@ type WeakHashTable<'Key, 'Value when 'Key : equality and 'Value : not struct> =
             EntryByKey : Dictionary<'Key, WeakReference>
             /// Keys explicitly set to null (no cleanup needed - null can't be collected)
             NullValueKeys : HashSet<'Key>
-            KeysWithUnusedData : ConcurrentQueue<'Key>
-            mutable ThreadSafeRunWhenUnusedData : unit -> unit
+            Notifications : Notifications<'Key>
+            // Root the handle itself. A weak reference owned only by a finalizable tracker can
+            // be finalized before the tracker, even while its target is live.
+            WeakNotifications : WeakReference<Notifications<'Key>>
             /// Weak table that ties finalizer objects to values. Must be rooted to prevent premature collection.
             CleanupTable : ConditionalWeakTable<'Value, Object>
         }
@@ -65,11 +73,17 @@ module WeakHashTable =
         (initialCapacity : int option)
         : WeakHashTable<'Key, 'Value>
         =
+        let notifications =
+            {
+                Pending = ConcurrentQueue ()
+                Callback = ignore
+            }
+
         {
             EntryByKey = Dictionary<'Key, WeakReference> (defaultArg initialCapacity 0)
             NullValueKeys = HashSet<'Key> ()
-            KeysWithUnusedData = ConcurrentQueue<'Key> ()
-            ThreadSafeRunWhenUnusedData = ignore
+            Notifications = notifications
+            WeakNotifications = WeakReference<_> notifications
             CleanupTable = ConditionalWeakTable<'Value, Object> ()
         }
 
@@ -77,7 +91,7 @@ module WeakHashTable =
     /// The callback fires when a value object is garbage collected (i.e., becomes unreachable).
     /// This is tied to the value's lifetime, not the table entry's: the callback may fire even
     /// after the key has been removed or the table cleared, as long as the value was previously
-    /// stored in the table and has now become unreachable.
+    /// stored in the table and has now become unreachable. Keep the table alive to receive notifications.
     ///
     /// WARNING: The callback runs on the finalizer thread. Do not call reclaimSpaceForKeysWithUnusedData
     /// (or any other WeakHashTable operation) from within this callback, as doing so is not thread-safe
@@ -87,7 +101,7 @@ module WeakHashTable =
         (threadSafeF : unit -> unit)
         : unit
         =
-        t.ThreadSafeRunWhenUnusedData <- threadSafeF
+        t.Notifications.Callback <- threadSafeF
 
     /// Tracks which keys reference a value; enqueues all on finalization.
     /// When the value becomes unreachable, the ConditionalWeakTable releases this tracker,
@@ -96,6 +110,9 @@ module WeakHashTable =
     type private CleanupTracker<'Key, 'Value when 'Key : equality and 'Value : not struct>
         (table : WeakHashTable<'Key, 'Value>)
         =
+        // A long-lived value keeps its tracker alive through the dependent handle. It must
+        // not keep an abandoned table (including its callback closure) alive through that tracker.
+        let owner = table.WeakNotifications
         let keys = ConcurrentDictionary<'Key, byte> ()
 
         member _.AddKey (key : 'Key) = keys.TryAdd (key, 0uy) |> ignore<bool>
@@ -104,10 +121,13 @@ module WeakHashTable =
 
         override _.Finalize () =
             try
-                for k in keys.Keys do
-                    table.KeysWithUnusedData.Enqueue k
+                match owner.TryGetTarget () with
+                | true, notifications ->
+                    for k in keys.Keys do
+                        notifications.Pending.Enqueue k
 
-                table.ThreadSafeRunWhenUnusedData ()
+                    notifications.Callback ()
+                | false, _ -> ()
             with _ ->
                 ()
 
@@ -165,7 +185,7 @@ module WeakHashTable =
         : unit
         =
         let rec processQueue () =
-            match t.KeysWithUnusedData.TryDequeue () with
+            match t.Notifications.Pending.TryDequeue () with
             | true, key ->
                 match t.EntryByKey.TryGetValue key with
                 | true, entry when not entry.IsAlive -> remove t key
