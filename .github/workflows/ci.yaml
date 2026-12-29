@@ -122,14 +122,30 @@ jobs:
     needs: [nuget-pack]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Download NuGet artifact
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: nuget-package
           path: packed
       - name: Check NuGet contents
-        # Verify that there is exactly one nupkg in the artifact that would be NuGet published
-        run: if [[ $(find packed -maxdepth 1 -name 'WoofWare.WeakHashTable.*.nupkg' -printf c | wc -c) -ne "1" ]]; then exit 1; fi
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(packed/WoofWare.WeakHashTable.*.nupkg)
+          test "${#packages[@]}" -eq 1
+          package=${packages[0]}
+          unzip -p "$package" light.png | cmp logos/light.png -
+          readme=$(unzip -p "$package" README.md)
+          if grep -Eiq '</?picture' <<< "$readme"; then
+            echo "The packed README still contains a picture element" >&2
+            exit 1
+          fi
+          for notice in LICENCE.md LICENCE_janestreet.md; do
+            unzip -p "$package" "$notice" | cmp "$notice" -
+            grep -Fq "](https://github.com/WoofWare/WoofWare.WeakHashTable/blob/main/$notice)" <<< "$readme"
+          done
 
   github-release-dry-run:
     runs-on: ubuntu-latest

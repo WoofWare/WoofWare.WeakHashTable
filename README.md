@@ -2,7 +2,7 @@
 
 [![NuGet version](https://img.shields.io/nuget/v/WoofWare.WeakHashTable.svg?style=flat-square)](https://www.nuget.org/packages/WoofWare.WeakHashTable)
 [![GitHub Actions status](https://github.com/WoofWare/WoofWare.WeakHashTable/actions/workflows/ci.yaml/badge.svg)](https://github.com/WoofWare/WoofWare.WeakHashTable/actions?query=branch%3Amain)
-[![License file](https://img.shields.io/github/license/WoofWare/WoofWare.WeakHashTable)](./LICENCE.md)
+[![License file](https://img.shields.io/github/license/WoofWare/WoofWare.WeakHashTable)](https://github.com/WoofWare/WoofWare.WeakHashTable/blob/main/LICENCE.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="logos/dark.svg">
@@ -24,8 +24,8 @@ Caveat emptor.
 # Licence
 
 This is a derivative work of [core_kernel](https://github.com/janestreet/core_kernel/tree/774a6821b14cbcdcde02cbbca1984ea32bf06184), used under the MIT licence.
-A copy of that licence is at [LICENCE_janestreet.md](LICENCE_janestreet.md).
+A copy of that licence is at [LICENCE_janestreet.md](https://github.com/WoofWare/WoofWare.WeakHashTable/blob/main/LICENCE_janestreet.md).
 All glory to Jane Street.
 
 WoofWare.WeakHashTable is licenced to you under the MIT licence.
-A copy of that licence is at [LICENCE.md](LICENCE.md).
+A copy of that licence is at [LICENCE.md](https://github.com/WoofWare/WoofWare.WeakHashTable/blob/main/LICENCE.md).
