@@ -31,7 +31,7 @@ type private CleanupTracker<'Key> (owner : WeakReference<Notifications<'Key>>) =
                 keys.SetTarget group
                 group
 
-        group.AddLast key, keys
+        struct (group.AddLast key, keys)
 
     override _.Finalize () =
         match owner.TryGetTarget () with
@@ -254,7 +254,7 @@ module WeakHashTable =
                         t.CleanupTable.Add (data, tracker)
                         tracker
 
-                let node, handle = tracker.Register entry.Key
+                let struct (node, handle) = tracker.Register entry.Key
                 Weak (WeakReference<'Value> data, node, handle)
 
         detach entry.Binding
