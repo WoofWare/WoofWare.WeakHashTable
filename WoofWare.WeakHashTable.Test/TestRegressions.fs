@@ -173,6 +173,42 @@ module TestRegressions =
             calls |> shouldEqual 1
             GC.KeepAlive table
 
+    type private ResurrectingValue (saved : obj ref) =
+        override this.Finalize () = saved.Value <- this
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private seedResurrecting table saved =
+        Table.addThrowing table 1 (ResurrectingValue saved :> obj)
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private registerAgain table key =
+        let saved = ref (null : obj)
+        seedResurrecting table saved
+        GC.Collect ()
+        GC.WaitForPendingFinalizers ()
+        let value = saved.Value
+        isNull value |> shouldEqual false
+        Table.mem table 1 |> shouldEqual false
+
+        // Register the resurrected object before draining its previous lifetime's cleanup.
+        Table.replace table key value
+        Table.reclaimSpaceForKeysWithUnusedData table
+        Table.find table key |> shouldEqual (Some value)
+
+        if key <> 1 then
+            Table.keyIsUsingSpace table 1 |> shouldEqual false
+
+        saved.Value <- (null : obj)
+        GC.KeepAlive value
+
+    [<TestCase(1) ; TestCase(2)>]
+    let ``a resurrected value has an independent cleanup lifetime`` (key : int) =
+        let table = Table.create<int, obj> None
+        registerAgain table key
+        collect ()
+        Table.reclaimSpaceForKeysWithUnusedData table
+        Table.keyIsUsingSpace table key |> shouldEqual false
+
     [<MethodImpl(MethodImplOptions.NoInlining)>]
     let private clearAndReuse table currentKey =
         let retiredKey = ref 1

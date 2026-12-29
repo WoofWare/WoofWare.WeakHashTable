@@ -19,8 +19,19 @@ type private Notifications<'Key> =
 
 // A tracker lives as long as its value. Neither the callback nor a key (which could
 // itself refer to the table) may provide a strong path from the tracker to the owner.
-type private CleanupTracker<'Key> (owner : WeakReference<Notifications<'Key>>) =
+type private CleanupTracker<'Key, 'Value when 'Value : not struct>
+    (owner : WeakReference<Notifications<'Key>>, value : 'Value)
+    =
+    let target = WeakReference<'Value> value
     let keys = WeakReference<LinkedList<'Key>> null
+
+    // All bindings for this lifetime share one short weak reference. Resurrection
+    // can restore a ConditionalWeakTable association, but cannot restore this target.
+    member _.Target = target
+
+    member _.IsLive =
+        let mutable current = Unchecked.defaultof<'Value>
+        target.TryGetTarget &current
 
     member _.Register (key : 'Key) =
         let group =
@@ -87,7 +98,7 @@ type WeakHashTable<'Key, 'Value when 'Key : equality and 'Value : not struct> =
             mutable AccessingEntries : bool
             Notifications : Notifications<'Key>
             WeakNotifications : WeakReference<Notifications<'Key>>
-            CleanupTable : ConditionalWeakTable<'Value, CleanupTracker<'Key>>
+            CleanupTable : ConditionalWeakTable<'Value, CleanupTracker<'Key, 'Value>>
         }
 
 /// Visitor for a WeakHashTable, intended for use with WeakHashTableCrate.
@@ -133,8 +144,9 @@ module WeakHashTable =
         }
 
     /// Registers a callback for collection of each distinct non-null value object.
-    /// Sharing one object across keys produces one notification. A notification can
-    /// arrive after removal, replacement or clear. Keep the table alive to receive it.
+    /// Sharing one object across keys produces one notification. Storing a resurrected
+    /// object starts a new lifetime. A notification can arrive after removal,
+    /// replacement or clear. Keep the table alive to receive it.
     ///
     /// The callback runs on the finalizer thread. Signal the owning thread and return
     /// promptly. Do not access the table here, even to reclaim space. Exceptions from
@@ -316,14 +328,18 @@ module WeakHashTable =
                 else
                     let tracker =
                         match t.CleanupTable.TryGetValue data with
-                        | true, tracker -> tracker
-                        | false, _ ->
-                            let tracker = CleanupTracker t.WeakNotifications
+                        | true, tracker when tracker.IsLive -> tracker
+                        | found, _ ->
+                            if found then
+                                // The previous lifetime's registrations may already be queued.
+                                t.CleanupTable.Remove data |> ignore
+
+                            let tracker = CleanupTracker (t.WeakNotifications, data)
                             t.CleanupTable.Add (data, tracker)
                             tracker
 
                     let struct (node, handle) = tracker.Register entry.Key
-                    Weak (WeakReference<'Value> data, node, handle)
+                    Weak (tracker.Target, node, handle)
 
             detach entry.Binding
             entry.Binding <- binding
