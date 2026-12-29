@@ -9,28 +9,19 @@ open FsUnitTyped
 
 [<TestFixture>]
 module TestWeakHashTable =
+    // Keep the value alive through the assertions and drop the entire frame before testing collection.
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private withValue (create : unit -> 'a) (check : 'a -> unit) =
+        let value = create ()
+        check value
+        GC.KeepAlive value
+
     let inline forceGc () =
         GC.Collect ()
         GC.WaitForPendingFinalizers ()
         GC.Collect ()
 
     let data (i : int) = ref i
-
-    [<MethodImpl(MethodImplOptions.NoInlining)>]
-    let addNoInline<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        (value : 'Value)
-        : unit
-        =
-        WeakHashTable.addThrowing t key value
-
-    [<OneTimeSetUp>]
-    let oneTimeSetup () =
-#if DEBUG
-        do failwith "These tests only run in release mode"
-#endif
-        ()
 
     [<Test>]
     let ``Test basic operations`` () =
@@ -40,36 +31,20 @@ module TestWeakHashTable =
         // Initially not present
         WeakHashTable.mem t key |> shouldEqual false
 
-        // Add key
-        WeakHashTable.addThrowing t key (data key)
+        let first, second, third = data key, data 14, data key
+        WeakHashTable.addThrowing t key first
+        GC.Collect (0)
         WeakHashTable.mem t key |> shouldEqual true
-
-        // Find should return the value
-        match WeakHashTable.find t key with
-        | Some v -> v.Value |> shouldEqual 13
-        | None -> failwith "Should find value"
-
-        // Replace with new value
-        WeakHashTable.replace t key (data 14)
-
-        match WeakHashTable.find t key with
-        | Some v -> v.Value |> shouldEqual 14
-        | None -> failwith "Should find value after replace"
-
-        // Remove key
+        WeakHashTable.find t key |> shouldEqual (Some first)
+        WeakHashTable.replace t key second
+        WeakHashTable.find t key |> shouldEqual (Some second)
         WeakHashTable.remove t key
         WeakHashTable.find t key |> shouldEqual None
-
-        // Add again
-        WeakHashTable.addThrowing t key (data key)
-
-        match WeakHashTable.find t key with
-        | Some v -> v.Value |> shouldEqual 13
-        | None -> failwith "Should find value after re-add"
-
-        // Clear
+        WeakHashTable.addThrowing t key third
+        WeakHashTable.find t key |> shouldEqual (Some third)
         WeakHashTable.clear t
         WeakHashTable.find t key |> shouldEqual None
+        GC.KeepAlive (first, second, third)
 
     // Test: keyIsUsingSpace and reclaimSpaceForKeysWithUnusedData
     [<Test>]
@@ -81,10 +56,13 @@ module TestWeakHashTable =
         (WeakHashTable.keyIsUsingSpace t key) |> shouldEqual false
         (WeakHashTable.mem t key) |> shouldEqual false
 
-        // Add key - now using space
-        WeakHashTable.addThrowing t key (data 0)
-        WeakHashTable.keyIsUsingSpace t key |> shouldEqual true
-        WeakHashTable.mem t key |> shouldEqual true
+        withValue
+            (fun () -> data 0)
+            (fun value ->
+                WeakHashTable.addThrowing t key value
+                WeakHashTable.keyIsUsingSpace t key |> shouldEqual true
+                WeakHashTable.mem t key |> shouldEqual true
+            )
 
         // Force GC to collect the value
         forceGc ()
@@ -111,24 +89,22 @@ module TestWeakHashTable =
         forceGc ()
         ran.Value |> shouldEqual false
 
-        // Add data and keep reference
-        do
-            let data = data key
-            WeakHashTable.addThrowing t key data
-
-            // GC with live reference - callback shouldn't run
-            forceGc ()
-            ran.Value |> shouldEqual false
-            GC.KeepAlive data
+        withValue
+            (fun () -> data key)
+            (fun value ->
+                WeakHashTable.addThrowing t key value
+                forceGc ()
+                ran.Value |> shouldEqual false
+            )
 
         forceGc ()
         ran.Value |> shouldEqual true
+        GC.KeepAlive t
 
     [<Test>]
     let ``reclaim does not lose later cleanup`` () =
         let t = WeakHashTable.create<int, obj> None
         let key = 41
-        let mutable value = obj ()
         let callbacks = ref 0
 
         WeakHashTable.setRunWhenUnusedData t (fun () -> callbacks.Value <- callbacks.Value + 1)
@@ -141,21 +117,19 @@ module TestWeakHashTable =
 
             GC.KeepAlive junk
 
-        addNoInline t key value
+        withValue
+            obj
+            (fun value ->
+                WeakHashTable.addThrowing t key value
 
-        // Run reclamation while the value is still strongly referenced.
-        for _ = 1 to 5 do
-            gcPressure ()
-            forceGc ()
-            WeakHashTable.reclaimSpaceForKeysWithUnusedData t
-            callbacks.Value |> shouldEqual 0
-            WeakHashTable.keyIsUsingSpace t key |> shouldEqual true
-            WeakHashTable.mem t key |> shouldEqual true
-            GC.KeepAlive value
-
-        callbacks.Value |> shouldEqual 0
-        GC.KeepAlive value
-        value <- (null : obj)
+                for _ = 1 to 5 do
+                    gcPressure ()
+                    forceGc ()
+                    WeakHashTable.reclaimSpaceForKeysWithUnusedData t
+                    callbacks.Value |> shouldEqual 0
+                    WeakHashTable.keyIsUsingSpace t key |> shouldEqual true
+                    WeakHashTable.mem t key |> shouldEqual true
+            )
 
         forceGc ()
         WeakHashTable.reclaimSpaceForKeysWithUnusedData t
@@ -169,20 +143,10 @@ module TestWeakHashTable =
         let t = WeakHashTable.create<int, obj> None
         let key = 99
 
-        let outcome =
-            try
-                WeakHashTable.addThrowing t key null
-                Choice1Of2 ()
-            with _ ->
-                Choice2Of2 ()
-
-        match outcome with
-        | Choice1Of2 () ->
-            WeakHashTable.find t key |> shouldEqual (Some null)
-            WeakHashTable.mem t key |> shouldEqual true
-        | Choice2Of2 () ->
-            WeakHashTable.keyIsUsingSpace t key |> shouldEqual false
-            WeakHashTable.mem t key |> shouldEqual false
+        WeakHashTable.addThrowing t key null
+        WeakHashTable.find t key |> shouldEqual (Some null)
+        WeakHashTable.keyIsUsingSpace t key |> shouldEqual true
+        WeakHashTable.mem t key |> shouldEqual true
 
     [<Test>]
     let ``null values can be stored and retrieved`` () =
@@ -303,23 +267,19 @@ module TestWeakHashTable =
             Baz : string
         }
 
-    // Return from the frame that holds the value before testing whether it was collected.
-    [<MethodImpl(MethodImplOptions.NoInlining)>]
-    let private withBlock (foo : int) (action : Struct ref -> unit) : unit =
-        let block =
-            {
-                Foo = foo
-                Bar = 0
-                Baz = "hello"
-            }
-            |> ref
-
-        action block
-        GC.KeepAlive block
-
     [<Test>]
     let ``mega test`` () =
         let t = WeakHashTable.create<int, Struct ref> None
+
+        let withBlock foo =
+            withValue (fun () ->
+                ref
+                    {
+                        Foo = foo
+                        Bar = 0
+                        Baz = "hello"
+                    }
+            )
 
         let stabilize () =
             forceGc ()
@@ -460,19 +420,18 @@ module TestWeakHashTable =
 
         WeakHashTable.setRunWhenUnusedData t (fun () -> callbacks <- callbacks + 1)
 
-        // Add the same value under three keys (use a scope so we can let it be collected)
-        do
-            let value = obj ()
-            WeakHashTable.addThrowing t key1 value
-            WeakHashTable.addThrowing t key2 value
-            WeakHashTable.replace t key3 value
+        withValue
+            obj
+            (fun value ->
+                WeakHashTable.addThrowing t key1 value
+                WeakHashTable.addThrowing t key2 value
+                WeakHashTable.replace t key3 value
 
-            // All should be present
-            WeakHashTable.mem t key1 |> shouldEqual true
-            WeakHashTable.mem t key2 |> shouldEqual true
-            WeakHashTable.mem t key3 |> shouldEqual true
-
-            GC.KeepAlive value
+                // All should be present
+                WeakHashTable.mem t key1 |> shouldEqual true
+                WeakHashTable.mem t key2 |> shouldEqual true
+                WeakHashTable.mem t key3 |> shouldEqual true
+            )
 
         // Force GC to finalize the value
         forceGc ()
@@ -528,23 +487,22 @@ module TestWeakHashTable =
 
         WeakHashTable.setRunWhenUnusedData t (fun () -> callbacks <- callbacks + 1)
 
-        // Add a non-null value (use a scope so we can let it be collected)
-        do
-            let value = obj ()
-            WeakHashTable.addThrowing t key value
+        withValue
+            obj
+            (fun value ->
+                WeakHashTable.addThrowing t key value
 
-            WeakHashTable.mem t key |> shouldEqual true
-            WeakHashTable.find t key |> shouldEqual (Some value)
+                WeakHashTable.mem t key |> shouldEqual true
+                WeakHashTable.find t key |> shouldEqual (Some value)
 
-            // Replace with null - old value is now unreferenced
-            WeakHashTable.replace t key null
+                // Replace with null - old value is now unreferenced
+                WeakHashTable.replace t key null
 
-            // Key should now have null value
-            WeakHashTable.mem t key |> shouldEqual true
-            WeakHashTable.find t key |> shouldEqual (Some null)
-            WeakHashTable.keyIsUsingSpace t key |> shouldEqual true
-
-            GC.KeepAlive value
+                // Key should now have null value
+                WeakHashTable.mem t key |> shouldEqual true
+                WeakHashTable.find t key |> shouldEqual (Some null)
+                WeakHashTable.keyIsUsingSpace t key |> shouldEqual true
+            )
 
         // Force GC to finalize the old non-null value
         forceGc ()
@@ -583,14 +541,6 @@ module TestWeakHashTable =
         WeakHashTable.find t key |> shouldEqual (Some null)
         WeakHashTable.keyIsUsingSpace t key |> shouldEqual true
 
-    [<MethodImpl(MethodImplOptions.NoInlining)>]
-    let private addSharedAndReplace (t : WeakHashTable<int, obj>) key1 key2 (value2 : obj) =
-        let sharedValue = obj ()
-        WeakHashTable.addThrowing t key1 sharedValue
-        WeakHashTable.addThrowing t key2 sharedValue
-        // Replace key1 with a different value - key1 now has value2, key2 still has sharedValue
-        WeakHashTable.replace t key1 value2
-
     [<Test>]
     let ``shared value replaced on one key does not reclaim the replaced key`` () =
         let t = WeakHashTable.create<int, obj> None
@@ -601,13 +551,17 @@ module TestWeakHashTable =
 
         WeakHashTable.setRunWhenUnusedData t (fun () -> callbacks <- callbacks + 1)
 
-        // Add a shared value under two keys, then replace one key with value2
-        addSharedAndReplace t key1 key2 value2
-
-        // key1 should have value2, key2 should have sharedValue (still alive until GC)
-        WeakHashTable.mem t key1 |> shouldEqual true
-        WeakHashTable.mem t key2 |> shouldEqual true
-        WeakHashTable.find t key1 |> shouldEqual (Some value2)
+        withValue
+            obj
+            (fun shared ->
+                WeakHashTable.addThrowing t key1 shared
+                WeakHashTable.addThrowing t key2 shared
+                WeakHashTable.replace t key1 value2
+                GC.Collect (0)
+                WeakHashTable.mem t key1 |> shouldEqual true
+                WeakHashTable.mem t key2 |> shouldEqual true
+                WeakHashTable.find t key1 |> shouldEqual (Some value2)
+            )
 
         // sharedValue is now unreachable - force GC to finalize it
         forceGc ()
@@ -615,9 +569,6 @@ module TestWeakHashTable =
         // Callback should have fired for sharedValue
         callbacks |> shouldEqual 1
 
-        // The cleanup tracker for sharedValue has both key1 and key2 enqueued.
-        // But key1 now has value2 (alive), so reclaim should NOT remove key1.
-        // key2 had sharedValue (now dead), so reclaim SHOULD remove key2.
         WeakHashTable.reclaimSpaceForKeysWithUnusedData t
 
         // key1 should survive with value2
@@ -679,6 +630,7 @@ module TestWeakHashTable =
 
         // The key should be collected because it's no longer held by the tracker
         keyWeak.IsAlive |> shouldEqual false
+        GC.KeepAlive t
 
         // Keep value alive so the tracker itself stays alive
         GC.KeepAlive value
@@ -724,6 +676,7 @@ module TestWeakHashTable =
         // oldValue's tracker by replace)
         forceGc ()
         keyWeak.IsAlive |> shouldEqual false
+        GC.KeepAlive t
 
         // Keep oldValue alive - if the test passes, this proves the key is NOT retained by oldValue's tracker
         GC.KeepAlive oldValue
@@ -756,6 +709,7 @@ module TestWeakHashTable =
         // handles this correctly. This test mainly verifies no exceptions occur.
         forceGc ()
         keyWeak.IsAlive |> shouldEqual false
+        GC.KeepAlive t
 
         GC.KeepAlive value
 
@@ -784,14 +738,6 @@ module TestWeakHashTable =
 
         GC.KeepAlive value
 
-    [<MethodImpl(MethodImplOptions.NoInlining)>]
-    let private addSharedAndRemoveOneKey (t : WeakHashTable<int, obj>) key1 key2 =
-        let sharedValue = obj ()
-        WeakHashTable.addThrowing t key1 sharedValue
-        WeakHashTable.addThrowing t key2 sharedValue
-        // Remove key1 - key2 still has sharedValue
-        WeakHashTable.remove t key1
-
     [<Test>]
     let ``shared value removed on one key leaves other key intact until value dies`` () =
         let t = WeakHashTable.create<int, obj> None
@@ -801,14 +747,18 @@ module TestWeakHashTable =
 
         WeakHashTable.setRunWhenUnusedData t (fun () -> callbacks <- callbacks + 1)
 
-        // Add a shared value under two keys, then remove one key
-        addSharedAndRemoveOneKey t key1 key2
-
-        // key1 should be removed, key2 should still have sharedValue (alive until GC)
-        WeakHashTable.keyIsUsingSpace t key1 |> shouldEqual false
-        WeakHashTable.mem t key1 |> shouldEqual false
-        WeakHashTable.keyIsUsingSpace t key2 |> shouldEqual true
-        WeakHashTable.mem t key2 |> shouldEqual true
+        withValue
+            obj
+            (fun shared ->
+                WeakHashTable.addThrowing t key1 shared
+                WeakHashTable.addThrowing t key2 shared
+                WeakHashTable.remove t key1
+                GC.Collect (0)
+                WeakHashTable.keyIsUsingSpace t key1 |> shouldEqual false
+                WeakHashTable.mem t key1 |> shouldEqual false
+                WeakHashTable.keyIsUsingSpace t key2 |> shouldEqual true
+                WeakHashTable.mem t key2 |> shouldEqual true
+            )
 
         // sharedValue is now unreachable - force GC to finalize it
         forceGc ()
