@@ -56,6 +56,10 @@
           inherit pname version dotnet-sdk dotnet-runtime;
           name = "WoofWare.WeakHashTable";
           src = ./.;
+          # F# sizes the debug directory from the absolute PDB path before mapping source paths.
+          preBuild = ''
+            dotnetBuildFlags+=("-p:PathMap=$PWD=/_" "-p:EmbeddedPdbRoot=/_")
+          '';
           projectFile = "./WoofWare.WeakHashTable/WoofWare.WeakHashTable.fsproj";
           testProjectFile = "./WoofWare.WeakHashTable.Test/WoofWare.WeakHashTable.Test.fsproj";
           disabledTests = ["WoofWare.WeakHashTable.Test.TestSurface.EnsureVersionIsMonotonic"];
