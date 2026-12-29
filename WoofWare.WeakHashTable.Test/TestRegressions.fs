@@ -182,3 +182,135 @@ module TestRegressions =
         keys |> Array.exists (fun key -> key.IsAlive) |> shouldEqual false
         GC.KeepAlive value
         GC.KeepAlive table
+
+    exception private HashFailure
+
+    type private FaultingKey () =
+        let mutable remaining = 0
+        member _.FailOnCall n = remaining <- n
+        override this.Equals other = obj.ReferenceEquals (this, other)
+
+        override _.GetHashCode () =
+            remaining <- remaining - 1
+
+            if remaining = 0 then
+                raise HashFailure
+
+            1
+
+    type private Write =
+        | Add
+        | ReplaceNull
+        | ReplaceLive
+        | RemoveLive
+
+    // Drop the old value and candidate together after the operation. Every successfully
+    // registered object should then produce exactly one callback.
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private injectFault table (key : FaultingKey) operation index =
+        let original =
+            match operation with
+            | Add -> None
+            | ReplaceNull -> Some null
+            | ReplaceLive
+            | RemoveLive -> Some (obj ())
+
+        let candidate = obj ()
+        original |> Option.iter (Table.addThrowing table key)
+        key.FailOnCall index
+
+        let failed =
+            try
+                match operation with
+                | Add -> Table.addThrowing table key candidate
+                | RemoveLive -> Table.remove table key
+                | ReplaceNull
+                | ReplaceLive -> Table.replace table key candidate
+
+                false
+            with HashFailure ->
+                true
+
+        key.FailOnCall 0
+
+        if failed then
+            Table.find table key |> shouldEqual original
+            Table.keyIsUsingSpace table key |> shouldEqual original.IsSome
+
+        GC.KeepAlive candidate
+        GC.KeepAlive original
+        failed
+
+    [<Test>]
+    let ``a failed write preserves the prior binding and its cleanup`` () =
+        for operation in [ Add ; ReplaceNull ; ReplaceLive ; RemoveLive ] do
+            let mutable failures = 0
+
+            for index in 1..8 do
+                let table = Table.create<FaultingKey, obj> None
+                let key = FaultingKey ()
+                let mutable calls = 0
+                Table.setRunWhenUnusedData table (fun () -> calls <- calls + 1)
+                let failed = injectFault table key operation index
+
+                if failed then
+                    failures <- failures + 1
+
+                collect ()
+                Table.reclaimSpaceForKeysWithUnusedData table
+
+                let expected =
+                    match operation with
+                    | RemoveLive -> 1
+                    | ReplaceLive -> if failed then 1 else 2
+                    | Add
+                    | ReplaceNull -> if failed then 0 else 1
+
+                if calls <> expected then
+                    failwithf "%A at hash call %d expected %d callbacks but got %d" operation index expected calls
+
+                Table.keyIsUsingSpace table key
+                |> shouldEqual (failed && operation = ReplaceNull)
+
+                GC.KeepAlive table
+
+            Assert.That (failures, Is.InRange (1, 7))
+
+    [<Test>]
+    let ``a failed reclamation can be retried`` () =
+        let table = Table.create<FaultingKey, obj> None
+        let key = FaultingKey ()
+        seedDead table key
+        collect ()
+        key.FailOnCall 1
+
+        Assert.Throws<HashFailure> (fun () -> Table.reclaimSpaceForKeysWithUnusedData table)
+        |> ignore
+
+        Table.reclaimSpaceForKeysWithUnusedData table
+        Table.keyIsUsingSpace table key |> shouldEqual false
+
+    [<TestCase(true) ; TestCase(false)>]
+    let ``queued cleanup never hashes a retired key`` (clear : bool) =
+        let table = Table.create<FaultingKey, obj> None
+        let key = FaultingKey ()
+        seedDead table key
+        collect ()
+        if clear then Table.clear table else Table.remove table key
+        key.FailOnCall 1
+        Table.reclaimSpaceForKeysWithUnusedData table
+
+    [<MethodImpl(MethodImplOptions.NoInlining)>]
+    let private abandonWithBackReference value =
+        let table = Table.create<obj, obj> None
+        Table.addThrowing table (box table) value
+        WeakReference table
+
+    [<Test>]
+    let ``a value cannot root its owner indirectly via a key`` () =
+        let value = obj ()
+        let table = abandonWithBackReference value
+        collect ()
+        collect ()
+        table.IsAlive |> shouldEqual false
+        GC.KeepAlive value

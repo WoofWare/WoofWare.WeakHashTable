@@ -705,8 +705,6 @@ module TestWeakHashTable =
         let keyWeak = addKeyReplaceMultipleTimesThenRemove t value 5
 
         // Force GC - if deduplication worked, key should be collected (removed from tracker once)
-        // If there were duplicates, the key might still be held... but actually ConcurrentDictionary
-        // handles this correctly. This test mainly verifies no exceptions occur.
         forceGc ()
         keyWeak.IsAlive |> shouldEqual false
         GC.KeepAlive t

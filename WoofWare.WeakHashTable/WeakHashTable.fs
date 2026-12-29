@@ -13,8 +13,56 @@ exception KeyAlreadyInUseException of obj
 
 type private Notifications<'Key> =
     {
-        Pending : ConcurrentQueue<'Key>
+        Pending : ConcurrentQueue<LinkedList<'Key>>
         mutable Callback : unit -> unit
+    }
+
+// A tracker lives as long as its value. Neither the callback nor a key (which could
+// itself refer to the table) may provide a strong path from the tracker to the owner.
+type private CleanupTracker<'Key> (owner : WeakReference<Notifications<'Key>>) =
+    let keys = WeakReference<LinkedList<'Key>> null
+
+    member _.Register (key : 'Key) =
+        let group =
+            match keys.TryGetTarget () with
+            | true, group -> group
+            | false, _ ->
+                let group = LinkedList<'Key> ()
+                keys.SetTarget group
+                group
+
+        group.AddLast key, keys
+
+    override _.Finalize () =
+        match owner.TryGetTarget () with
+        | false, _ -> ()
+        | true, notifications ->
+            // Only the table's thread reads or mutates the list. The finalizer just
+            // hands it over, even if the owner is currently removing a registration.
+            match keys.TryGetTarget () with
+            | true, group -> notifications.Pending.Enqueue group
+            | false, _ -> ()
+
+            // An exception escaping a user callback on the finalizer thread is fatal.
+            try
+                notifications.Callback ()
+            with _ ->
+                ()
+
+// Keep the weak handle itself alive for as long as there is a registration.
+// Otherwise its finalizer can run before the tracker's, losing cleanup for live tables.
+type private Binding<'Key, 'Value when 'Value : not struct> =
+    | ExplicitNull
+    | Weak of
+        target : WeakReference<'Value> *
+        registration : LinkedListNode<'Key> *
+        handle : WeakReference<LinkedList<'Key>>
+
+type private Entry<'Key, 'Value when 'Value : not struct> =
+    {
+        // Use the key owned by the dictionary, even when replace was passed an equal copy.
+        Key : 'Key
+        mutable Binding : Binding<'Key, 'Value>
     }
 
 /// <summary>
@@ -35,16 +83,10 @@ type private Notifications<'Key> =
 type WeakHashTable<'Key, 'Value when 'Key : equality and 'Value : not struct> =
     private
         {
-            /// Non-null values stored with weak references
-            EntryByKey : Dictionary<'Key, WeakReference>
-            /// Keys explicitly set to null (no cleanup needed - null can't be collected)
-            NullValueKeys : HashSet<'Key>
+            EntryByKey : Dictionary<'Key, Entry<'Key, 'Value>>
             Notifications : Notifications<'Key>
-            // Root the handle itself. A weak reference owned only by a finalizable tracker can
-            // be finalized before the tracker, even while its target is live.
             WeakNotifications : WeakReference<Notifications<'Key>>
-            /// Weak table that ties finalizer objects to values. Must be rooted to prevent premature collection.
-            CleanupTable : ConditionalWeakTable<'Value, Object>
+            CleanupTable : ConditionalWeakTable<'Value, CleanupTracker<'Key>>
         }
 
 /// Visitor for a WeakHashTable, intended for use with WeakHashTableCrate.
@@ -80,11 +122,10 @@ module WeakHashTable =
             }
 
         {
-            EntryByKey = Dictionary<'Key, WeakReference> (defaultArg initialCapacity 0)
-            NullValueKeys = HashSet<'Key> ()
+            EntryByKey = Dictionary (defaultArg initialCapacity 0)
             Notifications = notifications
             WeakNotifications = WeakReference<_> notifications
-            CleanupTable = ConditionalWeakTable<'Value, Object> ()
+            CleanupTable = ConditionalWeakTable ()
         }
 
     /// Sets the callback to run when unused data is detected.
@@ -103,236 +144,75 @@ module WeakHashTable =
         =
         t.Notifications.Callback <- threadSafeF
 
-    /// Tracks which keys reference a value; enqueues all on finalization.
-    /// When the value becomes unreachable, the ConditionalWeakTable releases this tracker,
-    /// triggering its finalizer which enqueues ALL keys that stored this value.
-    /// Uses ConcurrentDictionary for O(1) add/remove and automatic deduplication.
-    type private CleanupTracker<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (table : WeakHashTable<'Key, 'Value>)
-        =
-        // A long-lived value keeps its tracker alive through the dependent handle. It must
-        // not keep an abandoned table (including its callback closure) alive through that tracker.
-        let owner = table.WeakNotifications
-        let keys = ConcurrentDictionary<'Key, byte> ()
+    let private detach binding =
+        match binding with
+        | ExplicitNull -> ()
+        | Weak (_, node, _) -> node.List.Remove node
 
-        member _.AddKey (key : 'Key) = keys.TryAdd (key, 0uy) |> ignore<bool>
-
-        member _.RemoveKey (key : 'Key) = keys.TryRemove key |> ignore
-
-        override _.Finalize () =
-            try
-                match owner.TryGetTarget () with
-                | true, notifications ->
-                    for k in keys.Keys do
-                        notifications.Pending.Enqueue k
-
-                    notifications.Callback ()
-                | false, _ -> ()
-            with _ ->
-                ()
-
-    /// Removes key from its current value's tracker (if any and if different from newValue).
-    /// Call this before removing or replacing a key's entry to avoid retaining the key in the old tracker.
-    let private detachKeyFromOldValue<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        (newValue : 'Value voption)
-        : unit
-        =
+    /// Removes the binding and cancels any queued cleanup for this key.
+    let remove (t : WeakHashTable<'Key, 'Value>) (key : 'Key) : unit =
         match t.EntryByKey.TryGetValue key with
-        | true, entry ->
-            match entry.Target with
-            | :? 'Value as oldValue ->
-                let shouldDetach =
-                    match newValue with
-                    | ValueSome nv -> not (Object.referenceEquals oldValue nv)
-                    | ValueNone -> true
-
-                if shouldDetach then
-                    match t.CleanupTable.TryGetValue oldValue with
-                    | true, trackerObj -> (trackerObj :?> CleanupTracker<'Key, 'Value>).RemoveKey key
-                    | false, _ -> ()
-            | _ -> ()
         | false, _ -> ()
+        | true, entry ->
+            // Complete all user-defined hashing and equality before touching the registration.
+            if t.EntryByKey.Remove key then
+                detach entry.Binding
 
-    /// Removes a key from the table.
-    /// The key is also removed from its value's cleanup tracker, so it won't be enqueued
-    /// when the value is finalized.
-    let remove<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        : unit
-        =
-        detachKeyFromOldValue t key ValueNone
-        t.EntryByKey.Remove key |> ignore<bool>
-        t.NullValueKeys.Remove key |> ignore<bool>
-
-    /// Clears all entries from the table.
-    let clear<'Key, 'Value when 'Key : equality and 'Value : not struct> (t : WeakHashTable<'Key, 'Value>) : unit =
-        for key in t.EntryByKey.Keys do
-            detachKeyFromOldValue t key ValueNone
+    /// Clears all bindings, including registrations awaiting reclamation.
+    let clear (t : WeakHashTable<'Key, 'Value>) : unit =
+        for entry in t.EntryByKey.Values do
+            detach entry.Binding
 
         t.EntryByKey.Clear ()
-        t.NullValueKeys.Clear ()
+        // The pending groups are empty now. Do not keep their storage until a later reclaim.
+        while t.Notifications.Pending.TryDequeue () |> fst do
+            ()
 
-    /// Reclaims space for keys whose values have been garbage collected.
-    ///
-    /// WARNING: Do not call this from within the callback registered via setRunWhenUnusedData.
-    /// That callback runs on the finalizer thread, and calling this function from there is not
-    /// thread-safe: if other threads are accessing the table concurrently, data corruption may occur.
-    let reclaimSpaceForKeysWithUnusedData<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        : unit
-        =
-        let rec processQueue () =
-            match t.Notifications.Pending.TryDequeue () with
-            | true, key ->
-                match t.EntryByKey.TryGetValue key with
-                | true, entry when not entry.IsAlive -> remove t key
-                | _ -> ()
+    /// Reclaims slots whose values have been collected. If a key throws during removal,
+    /// the unfinished group remains queued for the next call. Run this on the owning
+    /// thread, never from the callback registered by setRunWhenUnusedData.
+    let reclaimSpaceForKeysWithUnusedData (t : WeakHashTable<'Key, 'Value>) : unit =
+        let pending = t.Notifications.Pending
 
-                processQueue ()
+        let rec drain () =
+            match pending.TryPeek () with
             | false, _ -> ()
+            | true, group ->
+                // Replacement and removal unlink the exact node, including after enqueue.
+                // Only current bindings for this collected value can remain in the list.
+                while group.Count > 0 do
+                    if not (t.EntryByKey.Remove group.First.Value) then
+                        invalidOp "A registered key could not be removed. Did its hash code change?"
 
-        processQueue ()
+                    group.RemoveFirst ()
 
-    /// Gets or creates a weak reference entry for a key
-    let private getEntry<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        : WeakReference
-        =
-        match t.EntryByKey.TryGetValue key with
-        | true, entry -> entry
-        | false, _ ->
-            let entry = WeakReference (null : obj)
-            t.EntryByKey.[key] <- entry
-            entry
+                pending.TryDequeue () |> ignore
+                drain ()
 
-    /// Checks if a key exists with a live value
-    let mem<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        : bool
-        =
-        t.NullValueKeys.Contains key
-        || match t.EntryByKey.TryGetValue key with
-           | true, entry -> entry.IsAlive
-           | false, _ -> false
-
-    /// Checks if a key is using space in the table (regardless of whether value is alive)
-    let keyIsUsingSpace<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        : bool
-        =
-        t.NullValueKeys.Contains key || t.EntryByKey.ContainsKey key
-
-    /// Sets data for an entry and registers finalizer.
-    /// If the value is already tracked (stored under another key), adds this key to the existing
-    /// tracker so ALL keys will be enqueued when the value is collected.
-    let private setData<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        (entry : WeakReference)
-        (data : 'Value)
-        : unit
-        =
-        // Check if this value is already being tracked (stored under another key)
-        match t.CleanupTable.TryGetValue data with
-        | true, existingObj ->
-            // Value already tracked - add this key to the existing tracker
-            (existingObj :?> CleanupTracker<'Key, 'Value>).AddKey key
-            entry.Target <- data
-        | false, _ ->
-            // New value - create a tracker and register it.
-            // The tracker is stored in t.CleanupTable (rooted) with data as key.
-            // When data becomes unreachable, the CWT releases the tracker, triggering its finalizer.
-            let tracker = CleanupTracker<'Key, 'Value> (t)
-            tracker.AddKey key
-            t.CleanupTable.Add (data, tracker)
-            entry.Target <- data
-
-    /// Replaces the value for a key.
-    /// The key is removed from the old value's tracker (if different) to avoid key retention.
-    let replace<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        (data : 'Value)
-        : unit
-        =
-        if Object.isNull data then
-            // Null value: remove from old tracker, store in NullValueKeys, remove from EntryByKey
-            detachKeyFromOldValue t key ValueNone
-            t.NullValueKeys.Add key |> ignore<bool>
-            t.EntryByKey.Remove key |> ignore<bool>
-        else
-            // Non-null value: remove from old tracker if different, store in EntryByKey, remove from NullValueKeys
-            t.NullValueKeys.Remove key |> ignore<bool>
-            detachKeyFromOldValue t key (ValueSome data)
-            // Check if an entry already existed BEFORE calling getEntry
-            let entryExisted = t.EntryByKey.ContainsKey key
-            let entry = getEntry t key
-
-            try
-                setData t key entry data
-            with _ ->
-                // If setData throws and we created a new entry, clean it up
-                if not entryExisted then
-                    t.EntryByKey.Remove key |> ignore<bool>
-
-                reraise ()
-
-    /// Adds a new key-value pair, raising an exception if key already exists with live value
-    let addThrowing<'Key, 'Value when 'Key : equality and 'Value : not struct>
-        (t : WeakHashTable<'Key, 'Value>)
-        (key : 'Key)
-        (data : 'Value)
-        : unit
-        =
-        // Check if key already has a live value (either null or non-null)
-        if t.NullValueKeys.Contains key then
-            raise (KeyAlreadyInUseException key)
-
-        if Object.isNull data then
-            // Check if key already has a live non-null value
-            match t.EntryByKey.TryGetValue key with
-            | true, entry when entry.IsAlive -> raise (KeyAlreadyInUseException key)
-            | _ ->
-                // Remove any dead entry to prevent reclaim from accidentally
-                // removing our new null value, then add to NullValueKeys
-                t.EntryByKey.Remove key |> ignore<bool>
-                t.NullValueKeys.Add key |> ignore<bool>
-        else
-            // Check if an entry already existed BEFORE calling getEntry
-            let entryExisted = t.EntryByKey.ContainsKey key
-            let entry = getEntry t key
-
-            if entry.IsAlive then
-                raise (KeyAlreadyInUseException key)
-
-            try
-                setData t key entry data
-            with _ ->
-                // If setData throws and we created a new entry, clean it up
-                if not entryExisted then
-                    t.EntryByKey.Remove key |> ignore<bool>
-
-                reraise ()
+        drain ()
 
     let private lookup (t : WeakHashTable<'Key, 'Value>) key =
-        if t.NullValueKeys.Contains key then
-            ValueSome Unchecked.defaultof<'Value>
-        else
-            // Passing the out parameter explicitly avoids a tuple allocation in Debug.
-            let mutable entry = Unchecked.defaultof<_>
+        // Passing the out parameters explicitly avoids tuple allocations in Debug.
+        let mutable entry = Unchecked.defaultof<_>
 
-            if t.EntryByKey.TryGetValue (key, &entry) then
-                match entry.Target with
-                | :? 'Value as value -> ValueSome value
-                | _ -> ValueNone
-            else
-                ValueNone
+        if t.EntryByKey.TryGetValue (key, &entry) then
+            match entry.Binding with
+            | ExplicitNull -> ValueSome Unchecked.defaultof<'Value>
+            | Weak (target, _, _) ->
+                let mutable value = Unchecked.defaultof<'Value>
+
+                if target.TryGetTarget &value then
+                    ValueSome value
+                else
+                    ValueNone
+        else
+            ValueNone
+
+    /// Checks whether a live binding exists, including an explicitly stored null.
+    let mem (t : WeakHashTable<'Key, 'Value>) (key : 'Key) : bool = ValueOption.isSome (lookup t key)
+
+    /// Checks whether the key still occupies a slot, including after collection.
+    let keyIsUsingSpace (t : WeakHashTable<'Key, 'Value>) (key : 'Key) : bool = t.EntryByKey.ContainsKey key
 
     /// Returns the current value, including Some null for an explicit null.
     let find<'Key, 'Value when 'Key : equality and 'Value : not struct>
@@ -343,6 +223,51 @@ module WeakHashTable =
         match lookup t key with
         | ValueNone -> None
         | ValueSome value -> Some value
+
+    /// Adds or replaces a binding. A failure hashing or comparing a key leaves the
+    /// previous binding and its cleanup registration intact.
+    let replace (t : WeakHashTable<'Key, 'Value>) (key : 'Key) (data : 'Value) : unit =
+        // The dictionary is the only place user-defined hashing and equality run.
+        // Finish that work before registering any callback or unlinking the old node.
+        let entry =
+            match t.EntryByKey.TryGetValue key with
+            | true, entry -> entry
+            | false, _ ->
+                let entry =
+                    {
+                        Key = key
+                        Binding = ExplicitNull
+                    }
+
+                t.EntryByKey.Add (key, entry)
+                entry
+
+        let binding =
+            if Object.isNull data then
+                ExplicitNull
+            else
+                let tracker =
+                    match t.CleanupTable.TryGetValue data with
+                    | true, tracker -> tracker
+                    | false, _ ->
+                        let tracker = CleanupTracker t.WeakNotifications
+                        t.CleanupTable.Add (data, tracker)
+                        tracker
+
+                let node, handle = tracker.Register entry.Key
+                Weak (WeakReference<'Value> data, node, handle)
+
+        detach entry.Binding
+        entry.Binding <- binding
+        // The tracker must not finalize until its registration is rooted by the table.
+        GC.KeepAlive data
+
+    /// Adds a binding or raises KeyAlreadyInUseException if a live binding already exists.
+    let addThrowing (t : WeakHashTable<'Key, 'Value>) (key : 'Key) (data : 'Value) : unit =
+        if mem t key then
+            raise (KeyAlreadyInUseException key)
+
+        replace t key data
 
     /// Returns the live value or calls defaultF once on a miss. If defaultF installs a live
     /// value for this key (including null), that value wins. Otherwise stores and returns its result.
